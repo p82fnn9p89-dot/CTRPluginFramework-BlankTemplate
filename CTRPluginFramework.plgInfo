@@ -27,4 +27,4 @@ Compatibility: Any
 
 MemorySize: 3MiB
 
-UsePrivateMemory: false
+UsePrivateMemory: true
