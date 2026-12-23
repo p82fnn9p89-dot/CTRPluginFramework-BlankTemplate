@@ -5,7 +5,8 @@ Version: # Plugin version
     Minor: 7
     Revision: 2
 
-Targets: # Low TitleId of games which are compatibles with this plugin (0 for all)
+Targets:
+    - 0x0005C300
 
 Title: CTRPF - Blank Template
 
