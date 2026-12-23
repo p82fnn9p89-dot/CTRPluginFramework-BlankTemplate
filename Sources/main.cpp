@@ -57,14 +57,14 @@ exit:
     // Useful to do code edits safely
     void    PatchProcess(FwkSettings &settings)
     {
-        ToggleTouchscreenForceOn();
+        // ToggleTouchscreenForceOn();
     }
 
     // This function is called when the process exits
     // Useful to save settings, undo patchs or clean up things
     void    OnProcessExit(void)
     {
-        ToggleTouchscreenForceOn();
+        // ToggleTouchscreenForceOn();
     }
 
     void    InitMenu(PluginMenu &menu)
