@@ -1,33 +1,26 @@
 name: Makefile CI
 
 on:
+  workflow_dispatch:
   push:
-    branches: [ master ]
-  pull_request:
-    branches: [ master ]
+    branches: [master]
 
 jobs:
   build:
-
     runs-on: ubuntu-latest
-    
+
     container:
       image: pablomk7/libctrpf:0.8.0
 
     steps:
-    - uses: actions/checkout@v2
-      
-    - name: Build Plugin
-      run: make
-      
-    - name: Upload Plugin
-      uses: actions/upload-artifact@v4
-      with:
-        name: Plugin 3GX File
-        path: CTRPluginFramework-BlankTemplate.3gx
-    
-    - name: Upload Plugin ELF
-      uses: actions/upload-artifact@v4
-      with:
-        name: Plugin ELF File
-        path: CTRPluginFramework-BlankTemplate.elf
+      - uses: actions/checkout@v4
+
+      - name: Build Plugin
+        run: make
+
+      - name: Upload Plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: Plugin-3GX
+          path: "**/*.3gx"
+          if-no-files-found: error
