@@ -83,23 +83,8 @@ exit:
         });*/
     }
 
-    int     main(void)
+    int main(void)
     {
-        PluginMenu *menu = new PluginMenu("Action Replay", 0, 8, 0,
-                                            "A blank template plugin.\nGives you access to the ActionReplay and others tools.");
-
-        // Synnchronize the menu with frame event
-        menu->SynchronizeWithFrame(true);
-
-        // Init our menu entries & folders
-        InitMenu(*menu);
-
-        // Launch menu and mainloop
-        menu->Run();
-
-        delete menu;
-
-        // Exit plugin
         return (0);
     }
 }
