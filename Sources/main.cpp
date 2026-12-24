@@ -68,7 +68,12 @@ exit:
     }
 
     void    InitMenu(PluginMenu &menu)
+    {menu += new MenuEntry("Ship HP Test", nullptr,
+    [](MenuEntry *entry)
     {
+        MessageBox("Slime MoriMori 3",
+                   "Plugin OK!")();
+    });
         // Create your entries here, or elsewhere
         // You can create your entries whenever/wherever you feel like it
         
