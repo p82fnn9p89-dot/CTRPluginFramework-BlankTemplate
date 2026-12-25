@@ -1,0 +1,124 @@
+name: ShipStats JP - CTRPF 0.5.1 legacy
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/legacy-build.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Nanquitas/CTRPluginFramework-BlankTemplate
+          ref: 098c7dd67f2289908981d36034be064c20216c6d
+          path: legacy
+      - name: Install historical compiler (community archive)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/r49"
+          curl --fail --location --retry 3 \
+            'https://wii.leseratte10.de/devkitPro/devkitARM/r49%20%282018%29/devkitARM_r49-linux.tar.xz' \
+            -o "$RUNNER_TEMP/r49.tar.xz"
+          sha256sum "$RUNNER_TEMP/r49.tar.xz"
+          tar -xJf "$RUNNER_TEMP/r49.tar.xz" -C "$RUNNER_TEMP/r49"
+          compiler="$(find "$RUNNER_TEMP/r49" -name arm-none-eabi-g++ -print -quit)"
+          test -n "$compiler"
+          arm="$(dirname "$(dirname "$compiler")")"
+          echo "DEVKITARM=$arm" >> "$GITHUB_ENV"
+          echo "DEVKITPRO=$(dirname "$arm")" >> "$GITHUB_ENV"
+          echo "$arm/bin" >> "$GITHUB_PATH"
+          "$compiler" --version
+          "$compiler" --version | grep -F '8.1.0'
+      - name: Prepare old template and 0001 packer
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f Sources/main.cpp
+          grep -F 'Ship Stats JP - test' Sources/main.cpp
+          test -f legacy/Lib/libCTRPluginFramework.a
+          ln -s Lib legacy/lib
+          cp legacy/Sources/main.cpp "$RUNNER_TEMP/control.cpp"
+          cp Sources/main.cpp "$RUNNER_TEMP/ship.cpp"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('legacy/Makefile')
+          s=p.read_text()
+          old='@3gxtool.exe -s $(TOPDIR)/objdump $(TOPDIR)/$(PLGINFO) $@'
+          assert old in s, 'Unexpected template Makefile'
+          p.write_text(s.replace(old,'@python3 $(TOPDIR)/pack0001.py $(TOPDIR)/objdump $@'))
+          PY
+          cat > legacy/pack0001.py <<'PY'
+          # Original minimal legacy writer, modeled on the documented 0001 header.
+          import struct, sys
+          from pathlib import Path
+          raw=Path(sys.argv[1]).read_bytes()
+          assert raw[:4] == bytes.fromhex('ff5f2de9'), 'Unexpected ARM bootloader entry'
+          assert 0 < len(raw) < 0x200000, 'Unexpected image size'
+          title=b'Ship Stats JP legacy\x00'
+          author=b'ShipStats / CTRPF\x00'
+          summary=b'Experimental ship parameter editor\x00'
+          desc=b'JP 000400000005C300. Backup save.\x00'
+          buf=bytearray(60)
+          def put(data):
+              off=len(buf)
+              buf.extend(data)
+              return len(data),off
+          def align(n):
+              buf.extend(b'\0'*(-len(buf)%n))
+          t=put(title); a=put(author); s=put(summary); d=put(desc)
+          align(4)
+          target=len(buf)
+          buf.extend(struct.pack('<I',0x0005C300))
+          align(16)
+          code=len(buf)
+          struct.pack_into('<8s13I',buf,0,b'3GX$0001',0x00050100,len(raw),code,
+                           *a,*t,*s,*d,1,target)
+          buf.extend(raw)
+          assert len(buf)==code+len(raw)
+          assert struct.unpack_from('<I',buf,target)[0]==0x0005C300
+          Path(sys.argv[2]).write_bytes(buf)
+          print(f'Legacy 0001 image: code at {code:#x}, {len(raw)} bytes, target 0005C300')
+          PY
+      - name: Build original control and custom source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p output
+          # Same legacy archive/bootloader/compiler for both builds.
+          cp "$RUNNER_TEMP/control.cpp" legacy/Sources/main.cpp
+          make -C legacy
+          cp legacy/legacy.3gx output/LegacyControl.3gx
+          make -C legacy clean
+          cp "$RUNNER_TEMP/ship.cpp" legacy/Sources/main.cpp
+          make -C legacy
+          cp legacy/legacy.3gx output/ShipStatsJP_Legacy.3gx
+          python3 - <<'PY'
+          from pathlib import Path
+          import struct
+          for p in Path('output').glob('*.3gx'):
+              b=p.read_bytes()
+              assert b[:8]==b'3GX$0001'
+              size,off=struct.unpack_from('<II',b,12)
+              count,target=struct.unpack_from('<II',b,52)
+              assert size+off==len(b) and count==1
+              assert struct.unpack_from('<I',b,target)[0]==0x0005C300
+              assert b[off:off+4]==bytes.fromhex('ff5f2de9')
+              if 'ShipStatsJP' in p.name:
+                  assert b'Ship Stats JP - test' in b
+              print(p, len(b), 'verified legacy header and entry')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShipStatsJP-Legacy-3GX
+          path: output/ShipStatsJP_Legacy.3gx
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Legacy-Control-3GX
+          path: output/LegacyControl.3gx
+          if-no-files-found: error
