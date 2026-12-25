@@ -99,7 +99,60 @@ static bool equipRead(Memory &m,Equip &s) {
         m.read(EQ_ATK,s.atk)&&m.read(EQ_SPD,s.spd) &&
         s.hp<=100000 && equipFloat(s.atk)&&equipFloat(s.spd);
 }
-// Derive delta from user-reported displayed stats, not assumed part bonuses.
+
+// Read-only equipment display resolver. Scan only the observed 64 KiB
+// neighborhood on explicit request; require a unique linked pair.
+constexpr U DISPLAY_MIN=0x081D0000, DISPLAY_END=0x081E0000;
+struct Display { U a,b; Equip raw,shown; };
+static bool displayFloat(U v,U &n) {
+    double x=double(number(v))*100.0;
+    if(!std::isfinite(x)||x<1||x>100000) return false;
+    double rounded=std::floor(x+0.5);
+    // Only integer-like values verified in the observed game records.
+    if(std::fabs(x-rounded)>0.1) return false;
+    n=U(rounded);
+    return true;
+}
+static bool displayAt(Memory &m,U b,Display &d) {
+    if(b<DISPLAY_MIN+0x40||b>DISPLAY_END-0x34||(b&3)) return false;
+    // Record B: observed invariant constants and relative pointers.
+    if(!eq(m,b+0x20,0x5544)||!eq(m,b+0x24,0x1564)||
+       !eq(m,b+0x10,0x3F800000)||!eq(m,b+0x14,0x3F000000)||
+       !eq(m,b+0x28,b-0x40)||!eq(m,b+0x2C,b+0x1594)) return false;
+    U p;
+    if(!m.read(b+0x30,p)||p<DISPLAY_MIN+0x10||p>DISPLAY_END-0x19C||(p&3)) return false;
+    U a=p+0x154;
+    if(a==b||!eq(m,a+0xC,0x5544)||!eq(m,a+0x10,0x20)||
+       !eq(m,a+0x14,p-0x10)||!eq(m,a+0x18,a+0x3C)||
+       !eq(m,a+0x1C,0x00430910)||!eq(m,a+0x20,0x004B7394)||
+       !eq(m,a+0x3C,0x5544)||!eq(m,a+0x40,8)||!eq(m,a+0x44,a+0xC)) return false;
+    Equip r;
+    if(!m.read(b,r.hp)||!m.read(b+4,r.atk)||!m.read(b+8,r.spd)||
+       !eq(m,a,r.hp)||!eq(m,a+4,r.atk)||!eq(m,a+8,r.spd)) return false;
+    Equip shown{r.hp,0,0};
+    if(!r.hp||r.hp>100000||!displayFloat(r.atk,shown.atk)||!displayFloat(r.spd,shown.spd)) return false;
+    d={a,b,r,shown};
+    return true;
+}
+static bool displayFind(Memory &m,Display &d) {
+    if(!equipSignature(m)) return false;
+    unsigned found=0;
+    for(U b=DISPLAY_MIN+0x40;b<=DISPLAY_END-0x34;b+=4) {
+        Display candidate;
+        if(displayAt(m,b,candidate)) {
+            if(++found>1) return false;
+            d=candidate;
+        }
+    }
+    return found==1;
+}
+static bool displaySame(Memory &m,const Display &d) {
+    Display now;
+    return equipSignature(m)&&displayAt(m,d.b,now)&&now.a==d.a&&
+        equipSame(now.raw,d.raw)&&equipSame(now.shown,d.shown);
+}
+
+// Derive delta from displayed stats, not assumed part bonuses.
 static bool equipTarget(const Equip &old,const Equip &screen,const Equip &target,Equip &out) {
     // Conservative experimental limits for this separate persistent record.
     if (!screen.hp||!screen.atk||!screen.spd ||
@@ -340,23 +393,35 @@ bool readDisplayed(U &n,const char *label,U example) {
     n=example;
     return kb.Open(n,example)==0&&n>0&&n<=100000;
 }
-void equipApply(MenuEntry*) {
+void equipApplyCommon(bool automatic) {
     if(engine.armed) { MessageBox("先に自動反映を停止してください。")(); return; }
     if(equipUndo) { MessageBox("前回の変更を戻すか、再起動してから実行してください。")(); return; }
-    if(!MessageBox("装備画面でのみ実行してください。\nセーブに残る可能性があります。\n現在の表示値を入力します。",DialogType::DialogYesNo)()) return;
+    if(!MessageBox(automatic?
+        "装備画面でのみ実行してください。\n現在値を自動取得します。\nセーブに残る可能性があります。":
+        "装備画面でのみ実行してください。\nセーブに残る可能性があります。\n現在の表示値を入力します。",DialogType::DialogYesNo)()) return;
     ship::Equip old,screen,next;
     if(!ship::equipRead(memory,old)) { MessageBox("装備データ不一致：変更なし")(); return; }
-    if(!readDisplayed(screen.hp,"装備画面に表示されているHP",2150)||
+    ship::Display display{};
+    if(automatic) {
+        if(!ship::displayFind(memory,display)) {
+            MessageBox("表示値を特定できません。\n書き込みはしていません。\n手動反映を使用してください。")(); return;
+        }
+        screen=display.shown;
+    } else if(!readDisplayed(screen.hp,"装備画面に表示されているHP",2150)||
        !readDisplayed(screen.atk,"装備画面に表示されているこうげき",260)||
        !readDisplayed(screen.spd,"装備画面に表示されているはやさ",160)) return;
     ship::Equip target{engine.cfg.hp,engine.cfg.atk,engine.cfg.spd};
     if(!ship::equipTarget(old,screen,target,next)) {
         MessageBox("試作版の範囲外、または内部値が負になります。\nHP 1～10000 / 攻撃 1～1000 / 速度 1～500")(); return;
     }
-    std::string s="3項目を一度だけ変更します。\nHP: "+std::to_string(screen.hp)+" → "+std::to_string(target.hp);
+    std::string s=automatic?"取得値が実際の表示と同じ時だけYes。\n":"3項目を一度だけ変更します。\n";
+    s+="HP: "+std::to_string(screen.hp)+" → "+std::to_string(target.hp);
     s+="\n攻撃: "+std::to_string(screen.atk)+" → "+std::to_string(target.atk);
     s+="\n速度: "+std::to_string(screen.spd)+" → "+std::to_string(target.spd);
     if(!MessageBox(s,DialogType::DialogYesNo)()) return;
+    if(automatic&&!ship::displaySame(memory,display)) {
+        MessageBox("表示データが変化しました。変更なし")(); return;
+    }
     unsigned result=ship::equipWrite(memory,old,next);
     if(result==0) {
         equipOriginal=old; equipApplied=next; equipUndo=true;
@@ -364,6 +429,8 @@ void equipApply(MenuEntry*) {
     } else if(result==1) MessageBox("変更を中止しました。")();
     else MessageBox("書き込み／復元を確認できません。\nセーブせず再起動してください。")();
 }
+void equipApply(MenuEntry*) { equipApplyCommon(false); }
+void equipAuto(MenuEntry*) { equipApplyCommon(true); }
 void equipRestore(MenuEntry*) {
     if(engine.armed||!equipUndo) { MessageBox("自動反映を停止し、復元可能な変更を確認してください。")(); return; }
     if(!MessageBox("装備画面にいることを確認し、\n今回の変更前に戻しますか？",DialogType::DialogYesNo)()) return;
@@ -384,7 +451,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,1,3,"Ship Stats JP - test\n日本版専用・試作版\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,1,4,"Ship Stats JP - test\n日本版専用・試作版\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
     *m += new MenuEntry("こうげきを設定",nullptr,atk);
@@ -395,6 +462,7 @@ int main(void) {
     *m += new MenuEntry("設定・動作状態を確認",nullptr,report);
     *m += new MenuEntry("HP診断1：ポインタ",nullptr,diagnose);
     *m += new MenuEntry("HP診断2：戦闘データ",nullptr,diagnose2);
+    *m += new MenuEntry("装備画面に反映（自動取得）",nullptr,equipAuto);
     *m += new MenuEntry("装備画面に反映（手動）",nullptr,equipApply);
     *m += new MenuEntry("装備変更を戻す",nullptr,equipRestore);
     runner=new MenuEntry("自動処理（操作不要）",run);
