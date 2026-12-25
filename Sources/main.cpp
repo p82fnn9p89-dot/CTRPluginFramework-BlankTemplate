@@ -58,6 +58,14 @@ static bool match(Memory &m,U addr,U expected,Probe *d,unsigned reason) {
         d->expected=expected; d->readable=ok; }
     return false;
 }
+// Variant 1 was observed with matching 5000 -> 4928 live HP.
+ // Preserve the original variant 2 gate; variant 1 additionally requires
+ // the observed backlink to the pointer owner. Never write these fields.
+static bool battleVariant(Memory &m,U h,Probe *d) {
+    if(eq(m,h+12,2)) return true;
+    if(eq(m,h+12,1)) return match(m,h+0x30,PTR-8,d,9);
+    return match(m,h+12,2,d,6);
+}
 static U resolve(Memory &m,const Snapshot &s,U originalAtk,U originalSpd,Probe *d=nullptr) {
     if(d) *d=Probe();
     U p=0;
@@ -68,7 +76,7 @@ static U resolve(Memory &m,const Snapshot &s,U originalAtk,U originalSpd,Probe *
     if(d) d->h=h;
     if (!m.writable(h)||!m.writable(h+4)) { if(d) d->reason=3; return 0; }
     if (!match(m,h,s.cur,d,4)||!match(m,h+4,s.max,d,5)||
-        !match(m,h+8,2,d,6)||!match(m,h+12,2,d,6)||
+        !match(m,h+8,2,d,6)||!battleVariant(m,h,d)||
         !match(m,h+16,0,d,6)||!match(m,h+20,0,d,6)||
         !match(m,h+24,originalAtk,d,7)||!match(m,h+28,originalSpd,d,8)||
         !match(m,h+32,0,d,6)||!match(m,h+36,0x5544,d,6)||
@@ -354,6 +362,7 @@ static const char *reasonName(unsigned n) {
         case 6: return "構造体の固定値不一致";
         case 7: return "こうげき元値不一致";
         case 8: return "はやさ元値不一致";
+        case 9: return "戦闘ポインタの参照元不一致";
         default: return "候補照合OK";
     }
 }
@@ -451,7 +460,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,1,4,"Ship Stats JP - test\n日本版専用・試作版\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,1,5,"Ship Stats JP - test\n日本版専用・試作版\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
     *m += new MenuEntry("こうげきを設定",nullptr,atk);
