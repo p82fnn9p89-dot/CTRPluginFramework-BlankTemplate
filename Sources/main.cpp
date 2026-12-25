@@ -75,6 +75,79 @@ static U resolve(Memory &m,const Snapshot &s,U originalAtk,U originalSpd,Probe *
         !match(m,h+40,0x140,d,6)) return 0;
     return h;
 }
+
+// Equipment data is also present in the port. These constants identify the
+// observed record, NOT the equipment screen. Only a confirmed manual action
+// may write it. Never call this from Engine::tick.
+constexpr U EQ_HP=0x0817D6BC, EQ_ATK=0x0817D6C0, EQ_SPD=0x0817D6C4;
+struct Equip { U hp,atk,spd; };
+static bool equipSame(const Equip &a,const Equip &b) {
+    return a.hp==b.hp&&a.atk==b.atk&&a.spd==b.spd;
+}
+static bool equipSignature(Memory &m) {
+    return !signature(m) &&
+        eq(m,0x0817D6B8,0x1194) && eq(m,0x0817D6C8,0x5544) &&
+        eq(m,0x0817D6CC,0x168) && eq(m,0x0817D6D0,0x0816CC3C) &&
+        eq(m,0x0817D6D4,0x0817BCB4);
+}
+static bool equipFloat(U v) {
+    float f=number(v);
+    return std::isfinite(f)&&f>=0&&double(f)<=1000.0;
+}
+static bool equipRead(Memory &m,Equip &s) {
+    return equipSignature(m) && m.read(EQ_HP,s.hp) &&
+        m.read(EQ_ATK,s.atk)&&m.read(EQ_SPD,s.spd) &&
+        s.hp<=100000 && equipFloat(s.atk)&&equipFloat(s.spd);
+}
+// Derive delta from user-reported displayed stats, not assumed part bonuses.
+static bool equipTarget(const Equip &old,const Equip &screen,const Equip &target,Equip &out) {
+    // Conservative experimental limits for this separate persistent record.
+    if (!screen.hp||!screen.atk||!screen.spd ||
+        screen.hp>100000||screen.atk>100000||screen.spd>100000 ||
+        !target.hp||!target.atk||!target.spd ||
+        target.hp>10000||target.atk>1000||target.spd>500) return false;
+    int64_t hp=int64_t(old.hp)+int64_t(target.hp)-screen.hp;
+    double a=double(number(old.atk))+(double(target.atk)-screen.atk)/100.0;
+    double b=double(number(old.spd))+(double(target.spd)-screen.spd)/100.0;
+    // Small negative rounding error at exactly zero is harmless.
+    if (a<0&&a>-0.000001) a=0;
+    if (b<0&&b>-0.000001) b=0;
+    if (hp<0||hp>100000||!std::isfinite(a)||!std::isfinite(b)||
+        a<0||a>1000||b<0||b>1000) return false;
+    out={U(hp),bits(float(a)),bits(float(b))};
+    return true;
+}
+// 0=success, 1=refused before write or rolled back, 2=rollback uncertain.
+static unsigned equipWrite(Memory &m,const Equip &old,const Equip &next) {
+    Equip now;
+    if (!equipRead(m,now)||!equipSame(old,now)) return 1;
+    const U addr[]={EQ_HP,EQ_ATK,EQ_SPD};
+    const U before[]={old.hp,old.atk,old.spd};
+    const U after[]={next.hp,next.atk,next.spd};
+    for (unsigned i=0;i<3;++i) if(!m.writable(addr[i])) return 1;
+    bool attempted[3]={false,false,false};
+    unsigned i=0;
+    for (;i<3;++i) {
+        if (!equipSignature(m)||!m.writable(addr[i])||!eq(m,addr[i],before[i])) break;
+        if (before[i]!=after[i]) {
+            attempted[i]=true;
+            if(!m.write(addr[i],after[i])||!eq(m,addr[i],after[i])) break;
+        }
+    }
+    if(i==3&&equipRead(m,now)&&equipSame(now,next)) return 0;
+    // Undo only our own recognized values, do not overwrite unrelated changes.
+    bool restored=true;
+    for (int j=int(i<3?i:2);j>=0;--j) {
+        if(!attempted[j]) continue;
+        U v=0;
+        if(!equipSignature(m)||!m.read(addr[j],v)) { restored=false; continue; }
+        if(v==before[j]) continue;
+        if(v!=after[j]||!m.writable(addr[j])||!m.write(addr[j],before[j])||
+            !eq(m,addr[j],before[j])) restored=false;
+    }
+    return restored&&equipRead(m,now)&&equipSame(now,old)?1:2;
+}
+
 struct Settings { U hp=3000, atk=500, spd=300; bool hpOn=false, statsOn=true; };
 // One application per battle, not a constant freeze. Invalid snapshots suppress writes.
 struct Engine {
@@ -259,6 +332,47 @@ void diagnose2(MenuEntry*) {
     s+="\n元速度: "+hex8(engine.baseSpd);
     MessageBox box(s); box();
 }
+
+ship::Equip equipOriginal{}, equipApplied{};
+bool equipUndo=false;
+bool readDisplayed(U &n,const char *label,U example) {
+    Keyboard kb(label); kb.IsHexadecimal(false);
+    n=example;
+    return kb.Open(n,example)==0&&n>0&&n<=100000;
+}
+void equipApply(MenuEntry*) {
+    if(engine.armed) { MessageBox("先に自動反映を停止してください。")(); return; }
+    if(equipUndo) { MessageBox("前回の変更を戻すか、再起動してから実行してください。")(); return; }
+    if(!MessageBox("装備画面でのみ実行してください。\nセーブに残る可能性があります。\n現在の表示値を入力します。",DialogType::DialogYesNo)()) return;
+    ship::Equip old,screen,next;
+    if(!ship::equipRead(memory,old)) { MessageBox("装備データ不一致：変更なし")(); return; }
+    if(!readDisplayed(screen.hp,"装備画面に表示されているHP",2150)||
+       !readDisplayed(screen.atk,"装備画面に表示されているこうげき",260)||
+       !readDisplayed(screen.spd,"装備画面に表示されているはやさ",160)) return;
+    ship::Equip target{engine.cfg.hp,engine.cfg.atk,engine.cfg.spd};
+    if(!ship::equipTarget(old,screen,target,next)) {
+        MessageBox("試作版の範囲外、または内部値が負になります。\nHP 1～10000 / 攻撃 1～1000 / 速度 1～500")(); return;
+    }
+    std::string s="3項目を一度だけ変更します。\nHP: "+std::to_string(screen.hp)+" → "+std::to_string(target.hp);
+    s+="\n攻撃: "+std::to_string(screen.atk)+" → "+std::to_string(target.atk);
+    s+="\n速度: "+std::to_string(screen.spd)+" → "+std::to_string(target.spd);
+    if(!MessageBox(s,DialogType::DialogYesNo)()) return;
+    unsigned result=ship::equipWrite(memory,old,next);
+    if(result==0) {
+        equipOriginal=old; equipApplied=next; equipUndo=true;
+        MessageBox("装備データ変更済み。\nメニューを閉じて表示を確認してください。\nまだセーブしないでください。")();
+    } else if(result==1) MessageBox("変更を中止しました。")();
+    else MessageBox("書き込み／復元を確認できません。\nセーブせず再起動してください。")();
+}
+void equipRestore(MenuEntry*) {
+    if(engine.armed||!equipUndo) { MessageBox("自動反映を停止し、復元可能な変更を確認してください。")(); return; }
+    if(!MessageBox("装備画面にいることを確認し、\n今回の変更前に戻しますか？",DialogType::DialogYesNo)()) return;
+    unsigned result=ship::equipWrite(memory,equipApplied,equipOriginal);
+    if(result==0) {
+        equipUndo=false; MessageBox("変更前の内部値に戻しました。")();
+    } else MessageBox("復元を確認できません。\nセーブせず再起動してください。")();
+}
+
 void run(MenuEntry *e) {
     if(!engine.armed) { e->Disable(); return; }
     engine.tick(memory);
@@ -270,7 +384,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,1,2,"Ship Stats JP - test\n日本版専用・試作版\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,1,3,"Ship Stats JP - test\n日本版専用・試作版\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
     *m += new MenuEntry("こうげきを設定",nullptr,atk);
@@ -281,6 +395,8 @@ int main(void) {
     *m += new MenuEntry("設定・動作状態を確認",nullptr,report);
     *m += new MenuEntry("HP診断1：ポインタ",nullptr,diagnose);
     *m += new MenuEntry("HP診断2：戦闘データ",nullptr,diagnose2);
+    *m += new MenuEntry("装備画面に反映（手動）",nullptr,equipApply);
+    *m += new MenuEntry("装備変更を戻す",nullptr,equipRestore);
     runner=new MenuEntry("自動処理（操作不要）",run);
     *m += runner;
     m->Run();
