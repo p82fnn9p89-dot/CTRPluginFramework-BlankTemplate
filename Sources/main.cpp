@@ -62,20 +62,20 @@ struct Engine {
     bool armed=false, statsDone=false,hpDone=false, fault=false;
     U good=0, absent=0, hPrev=0, prevCur=0, baseAtk=0,baseSpd=0;
     bool live=false, changed=false;
-    const char *status="DISARMED";
+    const char *status="自動反映：停止中";
     void resetBattle() {
         good=absent=hPrev=prevCur=baseAtk=baseSpd=0;
         live=changed=statsDone=hpDone=false;
     }
     void arm(bool enable) {
         armed=enable; fault=false; resetBattle();
-        status=enable?"Waiting for battle":"DISARMED";
+        status=enable?"船バトル待ち":"自動反映：停止中";
     }
     bool guardedWrite(Memory &m,U addr,U old,U value) {
         return m.writable(addr)&&eq(m,addr,old)&&
             (old==value||(m.write(addr,value)&&eq(m,addr,value)));
     }
-    void fail() { fault=true; armed=false; status="WRITE CHECK FAILED - DISARMED"; }
+    void fail() { fault=true; armed=false; status="書き込み失敗：停止しました"; }
     // Call from the menu game callback, not a background thread.
     void tick(Memory &m) {
         if (!armed||fault) return;
@@ -84,8 +84,8 @@ struct Engine {
             good=0; hPrev=prevCur=0; live=changed=false;
             // Invalid HP mirrors are not proof of battle exit.
             if (!signature(m)) {
-                if (++absent>=45) { resetBattle(); status="Waiting for battle"; }
-            } else { absent=0; status="Battle data inconsistent; no writes"; }
+                if (++absent>=45) { resetBattle(); status="船バトル待ち"; }
+            } else { absent=0; status="戦闘データ不一致：変更なし"; }
             return;
         }
         absent=0;
@@ -100,7 +100,7 @@ struct Engine {
             else if (s.cur!=prevCur) { changed=true; prevCur=s.cur; }
             live=h&&changed;
         }
-        if (good<12) { status="Checking battle"; return; }
+        if (good<12) { status="船バトルを確認中"; return; }
         if (cfg.statsOn&&!statsDone) {
             Snapshot again;
             if (!battle(m,again)||!same(s,again)) return;
@@ -108,12 +108,12 @@ struct Engine {
             if (!guardedWrite(m,ATK,s.atk,bits(float(cfg.atk)/100.0f))||
                 !guardedWrite(m,SPD,s.spd,bits(float(cfg.spd)/100.0f))) { fail(); return; }
             statsDone=true;
-            status="ATK / SPD applied";
+            status="こうげき・はやさ反映済み";
             // Obtain a new snapshot before HP operation.
             return;
         }
         if (cfg.hpOn&&!hpDone) {
-            status="HP waiting for verified damage/heal";
+            status="HP変動の確認待ち";
             if (!live) return;
             Snapshot again;
             if (!battle(m,again)||!same(s,again)||resolve(m,again,baseAtk,baseSpd)!=h) return;
@@ -124,9 +124,9 @@ struct Engine {
             } else {
                 if (!guardedWrite(m,h,s.cur,cfg.hp)||!guardedWrite(m,h+4,s.max,cfg.hp)) { fail(); return; }
             }
-            hpDone=true; status="HP applied (display may lag)";
+            hpDone=true; status="HP反映済み（表示更新待ち）";
         }
-        if ((!cfg.statsOn||statsDone)&&(!cfg.hpOn||hpDone)) status="Applied once; waiting for next battle";
+        if ((!cfg.statsOn||statsDone)&&(!cfg.hpOn||hpDone)) status="反映済み：次の戦闘待ち";
     }
 };
 }
@@ -157,31 +157,31 @@ void arm(MenuEntry*) {
     MessageBox(engine.status)();
 }
 void edit(U &v,const char *label) {
-    if (engine.armed) { MessageBox("Disarm before changing settings.")(); return; }
+    if (engine.armed) { MessageBox("設定前に自動反映を停止してください。")(); return; }
     Keyboard kb(label);
     kb.IsHexadecimal(false);
     U n=v;
     if (kb.Open(n,v)!=0) return;
-    if (n==0||n>INT_MAX) { MessageBox("Enter 1 to 2147483647.")(); return; }
+    if (n==0||n>INT_MAX) { MessageBox("1～2147483647を入力してください。")(); return; }
     v=n;
 }
-void hp(MenuEntry*) { edit(engine.cfg.hp,"Max HP (decimal)"); }
-void atk(MenuEntry*) { edit(engine.cfg.atk,"Attack (decimal)"); }
-void spd(MenuEntry*) { edit(engine.cfg.spd,"Speed (decimal)"); }
+void hp(MenuEntry*) { edit(engine.cfg.hp,"最大HP（10進数）"); }
+void atk(MenuEntry*) { edit(engine.cfg.atk,"こうげき（10進数）"); }
+void spd(MenuEntry*) { edit(engine.cfg.spd,"はやさ（10進数）"); }
 void toggleHp(MenuEntry*) {
-    if(engine.armed) { MessageBox("Disarm first.")(); return; }
+    if(engine.armed) { MessageBox("先に自動反映を停止してください。")(); return; }
     engine.cfg.hpOn=!engine.cfg.hpOn;
-    MessageBox(engine.cfg.hpOn?"Experimental HP: ON":"Experimental HP: OFF")();
+    MessageBox(engine.cfg.hpOn?"HP変更：ON":"HP変更：OFF")();
 }
 void toggleStats(MenuEntry*) {
-    if(engine.armed) { MessageBox("Disarm first.")(); return; }
+    if(engine.armed) { MessageBox("先に自動反映を停止してください。")(); return; }
     engine.cfg.statsOn=!engine.cfg.statsOn;
-    MessageBox(engine.cfg.statsOn?"ATK/SPD: ON":"ATK/SPD: OFF")();
+    MessageBox(engine.cfg.statsOn?"こうげき・はやさ変更：ON":"こうげき・はやさ変更：OFF")();
 }
 void report(MenuEntry*) {
     std::string s=engine.status;
-    s+="\nHP: "+std::to_string(engine.cfg.hp)+(engine.cfg.hpOn?" (ON)":" (OFF)");
-    s+="\nATK: "+std::to_string(engine.cfg.atk)+" / SPD: "+std::to_string(engine.cfg.spd);
+    s+="\n最大HP："+std::to_string(engine.cfg.hp)+(engine.cfg.hpOn?" (ON)":" (OFF)");
+    s+="\nこうげき："+std::to_string(engine.cfg.atk)+"\nはやさ："+std::to_string(engine.cfg.spd);
     s+=engine.cfg.statsOn?" (ON)":" (OFF)";
     MessageBox box(s); box();
 }
@@ -196,16 +196,16 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("Ship Stats JP - test",0,1,0,"Experimental. Backup save. Offline only.");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,1,1,"Ship Stats JP - test\n日本版専用・試作版\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
-    *m += new MenuEntry("Set max HP",nullptr,hp);
-    *m += new MenuEntry("Set attack",nullptr,atk);
-    *m += new MenuEntry("Set speed",nullptr,spd);
-    *m += new MenuEntry("Toggle experimental HP",nullptr,toggleHp);
-    *m += new MenuEntry("Toggle ATK / SPD",nullptr,toggleStats);
-    *m += new MenuEntry("ARM / DISARM automatic apply",nullptr,arm);
-    *m += new MenuEntry("Status / settings",nullptr,report);
-    runner=new MenuEntry("Automatic engine (use ARM above)",run);
+    *m += new MenuEntry("最大HPを設定",nullptr,hp);
+    *m += new MenuEntry("こうげきを設定",nullptr,atk);
+    *m += new MenuEntry("はやさを設定",nullptr,spd);
+    *m += new MenuEntry("HP変更 ON/OFF",nullptr,toggleHp);
+    *m += new MenuEntry("こうげき・はやさ ON/OFF",nullptr,toggleStats);
+    *m += new MenuEntry("自動反映 ON/OFF",nullptr,arm);
+    *m += new MenuEntry("設定・動作状態を確認",nullptr,report);
+    runner=new MenuEntry("自動処理（操作不要）",run);
     *m += runner;
     m->Run();
     engine.arm(false);
