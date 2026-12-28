@@ -543,7 +543,8 @@ void crewReport(MenuEntry*) {
     for(unsigned i=0;i<3;++i) {
         msg+="\n"+std::to_string(i+1)+": "+crewLabel(now.id[i]);
     }
-    MessageBox(msg)();
+    MessageBox box(msg);
+    box();
 }
 bool crewReady(ship::Crew &now) {
     if(engine.armed) { MessageBox("先に自動反映を停止してください。")(); return false; }
