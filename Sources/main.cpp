@@ -663,6 +663,128 @@ static void tacticTextScan(NameReader &r,TacticTextResults &out,bool runtime) {
     }
 }
 
+// v0.2.6: static text pointer neighborhood + character record cross-reference.
+// All addresses are observations in this game revision. Relative indices are
+// diagnostic offsets, not confirmed tactic numbers.
+constexpr U TABLE_FIRST=0x004C2F00,TABLE_END=0x004C3500;
+constexpr U TABLE_A=0x004C3178,TABLE_B=0x004C3164;
+constexpr U TEXT_A=0x0048E10E,TEXT_B=0x0048FB5A;
+struct TableRow { U slot,value; bool readable=false,textOK=false; std::string text; };
+struct TableRecord { U address; unsigned layout; std::vector<U> words; std::string name,detail; std::vector<U> nameIds; };
+struct TableReference { U address,target; bool toSlot; };
+struct TableReport {
+    std::vector<TableRow> rows;
+    std::vector<TableRecord> records;
+    std::vector<TableReference> refs;
+    unsigned unread=0,refRead=0,refUnread=0,refTotal=0,runStart=0,runEnd=0;
+    unsigned layoutA=0,layoutB=0;
+    bool anchors=false;
+};
+static bool tableText(NameReader &r,U a,std::string &out) {
+    out.clear();
+    if((a&1)||a<0x00450000||a>=0x004B2000)return false;
+    for(unsigned i=0;i<=64;++i) {
+        uint8_t b[2];
+        if(a+2*i+2>0x004B2000||!r.read(a+2*i,b,2))return false;
+        uint16_t c=name16(b);
+        if(!c)return !out.empty();
+        if(i==64||!nativeChar(c))return false;
+        nativeUtf8Append(out,c);
+    }
+    return false;
+}
+static bool tableAnchors(NameReader &r) {
+    U a,b;std::string x,y;
+    return nativeWord(r,TABLE_A,a)&&a==TEXT_A&&nativeWord(r,TABLE_B,b)&&b==TEXT_B&&
+        tableText(r,a,x)&&tableText(r,b,y)&&
+        x=="やまなりに　ぶっぱなせ！"&&y=="テキせんに　ダメージ！";
+}
+static void tableCollectRecords(NameReader &r,TableReport &d) {
+    U names[NATIVE_LAST+1]{};
+    for(U id=1;id<=NATIVE_LAST;++id) {
+        if(!nativeWord(r,nativeAddress(id),names[id]))++d.unread;
+        if(nativeIndex(id)>=0)names[id]=NATIVE_DASH; // use original pointer
+    }
+    // 28-byte records from screenshots; gap 46 -> 59 is allowed.
+    // 36-byte records use a different first ID; map by name pointer only.
+    struct Layout { U begin,end,anchor; unsigned words; U anchorId,anchorName; };
+    const Layout ls[]={
+        {0x003F6314,0x003F7000,0x003F6480,7,0x0D,0x00488AE8},
+        {0x004096B4,0x0040A000,0x004098F4,9,0x10,0x00488AE8}
+    };
+    for(unsigned k=0;k<2;++k) {
+        const auto &l=ls[k]; U id,n;
+        if(!nativeWord(r,l.anchor,id)||!nativeWord(r,l.anchor+4,n)||
+           id!=l.anchorId||n!=l.anchorName)continue;
+        for(U p=l.begin;p+4*l.words<=l.end;p+=4*l.words) {
+            uint8_t b[36];
+            if(!r.read(p,b,l.words*4)){++d.unread;continue;}
+            U first=name32(b),np=name32(b+4),dp=name32(b+8);
+            if(!first||first>0x1000||np<0x00480000||np>=0x004B0000||
+                dp<0x00450000||dp>=0x004B8000||(np&1)||(dp&1))continue;
+            TableRecord rec;rec.address=p;rec.layout=l.words;
+            if(!tableText(r,np,rec.name))continue;
+            if(!tableText(r,dp,rec.detail))rec.detail="(not decoded)";
+            for(unsigned i=0;i<l.words;++i)rec.words.push_back(name32(b+4*i));
+            // The placeholder may correspond to many IDs. Do not assign a
+            // character from "-" alone. ID first word remains visible.
+            if(np!=NATIVE_DASH)for(U j=1;j<=NATIVE_LAST;++j)if(names[j]==np)rec.nameIds.push_back(j);
+            if(k==0)++d.layoutA;else ++d.layoutB;
+            d.records.push_back(rec);
+        }
+    }
+}
+static void tableCollect(NameReader &r,TableReport &d,bool runtime) {
+    d=TableReport{};
+    d.anchors=tableAnchors(r);
+    if(!d.anchors)return;
+    for(U p=TABLE_FIRST;p<TABLE_END;p+=4) {
+        TableRow row;row.slot=p;row.value=0;
+        row.readable=nativeWord(r,p,row.value);
+        if(!row.readable)++d.unread;
+        row.textOK=row.readable&&tableText(r,row.value,row.text);
+        if(!row.textOK)row.text.clear();
+        d.rows.push_back(row);
+    }
+    unsigned a=(TABLE_A-TABLE_FIRST)/4,b=(TABLE_B-TABLE_FIRST)/4;
+    unsigned lo=b,hi=a+1;
+    bool contiguous=true;
+    for(unsigned i=b;i<=a;++i)if(!d.rows[i].textOK)contiguous=false;
+    if(contiguous) {
+        while(lo&&d.rows[lo-1].textOK)--lo;
+        while(hi<d.rows.size()&&d.rows[hi].textOK)++hi;
+        d.runStart=d.rows[lo].slot;d.runEnd=TABLE_FIRST+4*hi;
+    }
+    tableCollectRecords(r,d);
+    // Exact pointers to either anchor string or the slots of decoded rows.
+    // Only search the already-tested v0.2.5 mapped ranges.
+    std::vector<U> targets;
+    for(const auto &row:d.rows)if(row.textOK)targets.push_back(row.slot);
+    targets.push_back(TEXT_A);targets.push_back(TEXT_B);
+    std::sort(targets.begin(),targets.end());
+    std::vector<unsigned> per(targets.size(),0);
+    std::vector<uint8_t> page(4096);
+    for(unsigned j=0;j<(runtime?3u:1u);++j) {
+        auto range=tacticTextRanges[j];
+        for(U p=range.start;p<range.end;p+=4096) {
+            if(!r.read(p,page.data(),4096)){++d.refUnread;continue;}
+            ++d.refRead;
+            for(unsigned i=0;i<4096;i+=4) {
+                U addr=p+i,v=name32(page.data()+i);
+                if(addr>=TABLE_FIRST&&addr<TABLE_END)continue;
+                if(v<targets.front()||v>targets.back())continue;
+                auto it=std::lower_bound(targets.begin(),targets.end(),v);
+                if(it==targets.end()||*it!=v)continue;
+                ++d.refTotal;
+                unsigned q=unsigned(it-targets.begin());
+                if(per[q]<16&&d.refs.size()<512) {
+                    d.refs.push_back({addr,v,v!=TEXT_A&&v!=TEXT_B});++per[q];
+                }
+            }
+        }
+    }
+}
+
 struct NameHit { U address; uint16_t next; bool hasNext; };
 struct NameResults {
     std::vector<NameHit> hits[NAME_KEYS];
@@ -1905,6 +2027,97 @@ void tacticTextExport(MenuEntry*) {
     } else MessageBox("TXT保存失敗。途中のファイルが残る場合があります。")();
 }
 
+// v0.2.6 diagnostic export; capture and write while the game remains paused.
+static std::string tableSummary(const ship::TableReport &d) {
+    unsigned decoded=0;
+    for(const auto &row:d.rows)if(row.textOK)++decoded;
+    return "作戦名候補 "+std::to_string(decoded)+"件\nキャラ構造 28B: "+std::to_string(d.layoutA)+
+        " / 36B: "+std::to_string(d.layoutB)+"\n直接参照 "+std::to_string(d.refTotal)+
+        "件\n未読 "+std::to_string(d.unread+d.refUnread)+"\n作戦番号・行動は未確定";
+}
+static std::string tableReportText(const ship::TableReport &d,bool runtime) {
+    std::string out="Slime MoriMori 3 JP v0.2.6 - tactic table diagnostic\nTITLE=000400000005C300\nMODE=";
+    out+=(runtime?"STATIC_AND_RAM":"STATIC_ONLY");
+    out+="\nANCHORS_OK=1\nANCHOR_A_SLOT=004C3178 TARGET=0048E10E\nANCHOR_B_SLOT=004C3164 TARGET=0048FB5A";
+    out+="\nTABLE_WINDOW="+hex8(ship::TABLE_FIRST)+"-"+hex8(ship::TABLE_END)+" (end exclusive)";
+    out+="\nCONTIGUOUS_TEXT_RUN="+hex8(d.runStart)+"-"+hex8(d.runEnd)+" (candidate, clipped to window)";
+    out+="\nTABLE: slot pointer relative_word_from_A candidate_run_index text (not confirmed tactic IDs)\n";
+    for(const auto &row:d.rows) {
+        int relative=(int(row.slot)-int(ship::TABLE_A))/4;
+        out+=hex8(row.slot)+" "+(row.readable?hex8(row.value):std::string("????????"))+
+            " rel="+std::to_string(relative);
+        if(d.runStart&&row.slot>=d.runStart&&row.slot<d.runEnd)
+            out+=" idx="+std::to_string((row.slot-d.runStart)/4);
+        else out+=" idx=-";
+        if(row.textOK)out+=" "+row.text;
+        else out+=" (not decoded)";
+        out+="\n";
+    }
+    out+="\nRECORDS: suspected structures, not confirmed tactic fields. name_ids derived from pointer equality only.\n";
+    out+="LAYOUT28_COUNT="+std::to_string(d.layoutA)+" LAYOUT36_COUNT="+std::to_string(d.layoutB)+"\n";
+    for(const auto &rec:d.records) {
+        out+=hex8(rec.address)+" bytes="+std::to_string(rec.layout*4)+" first="+hex8(rec.words[0])+
+            " name="+rec.name+" name_ids=";
+        for(U id:rec.nameIds)out+=crewHex(id)+",";
+        out+=" detail="+rec.detail+"\n  RAW";
+        for(U w:rec.words)out+=" "+hex8(w);
+        out+="\n";
+        // Check every raw field against the *actual* table slot or text
+        // pointer, not against arbitrary small numbers.
+        for(unsigned i=0;i<rec.words.size();++i)for(const auto &row:d.rows)
+            if(row.textOK&&(rec.words[i]==row.slot||rec.words[i]==row.value)) {
+                out+="  MATCH +"+crewHex(i*4)+(rec.words[i]==row.slot?" SLOT ":" TEXT ")+
+                    hex8(row.slot)+" "+row.text+"\n";
+            }
+    }
+    out+="\nREF_PAGES_READ="+std::to_string(d.refRead)+" SKIPPED="+std::to_string(d.refUnread)+
+        " READ_FAILURES="+std::to_string(d.unread)+" REF_TOTAL="+std::to_string(d.refTotal)+
+        " REF_SAVED="+std::to_string(d.refs.size())+"\n";
+    out+="REF: address target kind context (4-byte words from address-16)\n";
+    for(const auto &ref:d.refs) {
+        U now;bool live=ship::nativeWord(tacticTextMemory,ref.address,now)&&now==ref.target;
+        out+=hex8(ref.address)+" -> "+hex8(ref.target)+(ref.toSlot?" SLOT ":" TEXT ")+
+            (live?textContext(ref.address,12,16):std::string("STALE_OR_UNREADABLE"))+"\n";
+    }
+    return out;
+}
+static bool tableSave(const std::string &path,const std::string &data) {
+    if(File::Exists(path)!=0)return false;
+    File f;if(File::Open(f,path,File::RWC|File::SYNC)!=0)return false;
+    bool ok=true;
+    for(size_t p=0;p<data.size();p+=4096) {
+        U len=U(std::min<size_t>(4096,data.size()-p));
+        if(f.Write(data.data()+p,len)!=0){ok=false;break;}
+    }
+    if(ok)ok=f.Flush()==0&&f.GetSize()==data.size();
+    if(f.Close()!=0)ok=false;
+    return ok;
+}
+void tacticTableExport(MenuEntry*) {
+    if(!nameDiagnosticReady(false))return;
+    Keyboard kb("作戦テーブル診断",std::vector<std::string>{
+       "固定データのみ","固定＋戦闘RAM（船バトル中・推奨）"});
+    int mode=kb.Open();if(mode<0||mode>1)return;
+    if(!MessageBox("固定作戦名テーブルとキャラ構造を読み取り、TXTを保存します。\n数秒～数十秒かかることがあります。\nゲームデータの書き換えなし。",DialogType::DialogYesNo)())return;
+    if(!nameDiagnosticReady(false))return;
+    std::string filename,path;
+    for(unsigned i=0;i<100;++i) {
+        char n[32];std::snprintf(n,sizeof(n),"tactic_table_%02u.txt",i);
+        filename=n;path="/luma/plugins/000400000005C300/"+filename;
+        int exists=File::Exists(path);
+        if(exists==0)break;
+        if(exists!=1){MessageBox("SDフォルダを確認できません。")();return;}
+        path.clear();
+    }
+    if(path.empty()){MessageBox("出力先が満杯です。")();return;}
+    ship::TableReport report;
+    ship::tableCollect(tacticTextMemory,report,mode==1);
+    if(!report.anchors){MessageBox("固定作戦名の確認値が一致しません。診断中止。")();return;}
+    if(tableSave(path,tableReportText(report,mode==1))) {
+        MessageBox msg("TXT保存成功\n"+filename+"\n"+tableSummary(report));msg();
+    } else MessageBox("TXT保存に失敗しました。途中のファイルが残る場合があります。")();
+}
+
 static std::string hex16(uint16_t v) {
     char buf[8]; std::snprintf(buf,sizeof(buf),"%04X",unsigned(v)); return std::string(buf);
 }
@@ -2019,7 +2232,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,2,5,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,2,6,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -2080,6 +2293,7 @@ int main(void) {
     *tt += new MenuEntry("作戦名候補の一覧",nullptr,tacticTextList);
     *tt += new MenuEntry("作戦名・参照先をTXT保存",nullptr,tacticTextExport);
     *ability += tt;
+    *ability += new MenuEntry("作戦テーブル診断・TXT保存（読取のみ）",nullptr,tacticTableExport);
     *crew += ability;
     MenuFolder *names=new MenuFolder("名前データ診断（読取のみ）");
     *names += new MenuEntry("3人の表示名を診断",nullptr,diagnoseNames);
