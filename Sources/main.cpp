@@ -4,6 +4,7 @@
 #include <cstring>
 #include <cmath>
 #include <string>
+#include <vector>
 #include <climits>
 #include <cstdio>
 #ifndef SHIP_HOST_TEST
@@ -210,6 +211,69 @@ static unsigned equipWrite(Memory &m,const Equip &old,const Equip &next) {
     }
     return restored&&equipRead(m,now)&&equipSame(now,old)?1:2;
 }
+
+// Crew roster (port): observed with three independent in-game slot changes.
+// These record guards are not a proof of the current screen. Require explicit
+// confirmation that the ship member menu is open and never write automatically.
+constexpr U CREW_BASE=0x0817E35C;
+struct Crew { U id[3]; };
+static bool crewSame(const Crew &a,const Crew &b) {
+    return a.id[0]==b.id[0]&&a.id[1]==b.id[1]&&a.id[2]==b.id[2];
+}
+static bool crewRead(Memory &m,Crew &c) {
+    if(signature(m)||!eq(m,0x0817E354,0)||!eq(m,0x0817E358,0x64)||
+        !eq(m,0x0817E368,0)) return false;
+    for(unsigned i=0;i<3;++i)
+        if(!m.read(CREW_BASE+4*i,c.id[i])||c.id[i]>0xFF) return false;
+    return true;
+}
+static bool crewInput(U id) { return id>=1&&id<=0xFE; }
+static bool crewKnown(U id) {
+    return id==0x0A||id==0x0D||id==0x33||id==0x35||id==0x36||id==0x55;
+}
+static bool crewDuplicate(const Crew &c,unsigned slot,U id) {
+    for(unsigned i=0;i<3;++i) if(i!=slot&&c.id[i]==id) return true;
+    return false;
+}
+// 0=success, 1=refused before write, 2=write/readback uncertain.
+// Only one aligned 32-bit roster word is ever written.
+static unsigned crewWrite(Memory &m,const Crew &old,unsigned slot,U value) {
+    Crew now{};
+    if(slot>=3||value>0xFF||!crewRead(m,now)||!crewSame(now,old)) return 1;
+    U addr=CREW_BASE+4*slot;
+    if(!m.writable(addr)||!eq(m,addr,old.id[slot])) return 1;
+    if(old.id[slot]==value) return 0;
+    Crew next=old; next.id[slot]=value;
+    if(!m.write(addr,value)||!crewRead(m,now)||!crewSame(now,next)) return 2;
+    return 0;
+}
+struct CrewUndo { bool active=false; U original=0,applied=0; };
+struct CrewJournal {
+    CrewUndo slot[3];
+    bool fault=false;
+    unsigned change(Memory &m,const Crew &old,unsigned n,U value) {
+        if(fault||n>=3||!crewInput(value)||crewDuplicate(old,n,value)) return 1;
+        CrewUndo &u=slot[n];
+        if(u.active&&old.id[n]!=u.applied) return 1;
+        unsigned result=crewWrite(m,old,n,value);
+        if(result==2) fault=true;
+        if(result==0&&old.id[n]!=value) {
+            if(!u.active) u.original=old.id[n];
+            u.applied=value;
+            u.active=value!=u.original;
+        }
+        return result;
+    }
+    unsigned restore(Memory &m,const Crew &old,unsigned n) {
+        if(fault||n>=3||!slot[n].active||old.id[n]!=slot[n].applied) return 1;
+        CrewUndo &u=slot[n];
+        if(crewDuplicate(old,n,u.original)) return 1;
+        unsigned result=crewWrite(m,old,n,u.original);
+        if(result==2) fault=true;
+        if(result==0) u=CrewUndo();
+        return result;
+    }
+};
 
 struct Settings { U hp=3000, atk=500, spd=300; bool hpOn=false, statsOn=true; };
 // One application per battle, not a constant freeze. Invalid snapshots suppress writes.
@@ -451,6 +515,84 @@ void equipRestore(MenuEntry*) {
     } else MessageBox("復元を確認できません。\nセーブせず再起動してください。")();
 }
 
+ship::CrewJournal crewJournal;
+static std::string crewHex(U id) {
+    char buf[12]; std::snprintf(buf,sizeof(buf),"%02lX",(unsigned long)id);
+    return std::string(buf);
+}
+static const char *crewName(U id) {
+    switch(id) {
+        case 0x0A: return "ゴースト";
+        case 0x0D: return "ガメゴン";
+        case 0x33: return "ミイホン";
+        case 0x35: return "ドラお";
+        case 0x36: return "スライバ";
+        case 0x55: return "敵専用（名前なし）";
+        default: return "未確認";
+    }
+}
+static std::string crewLabel(U id) {
+    return crewHex(id)+" ("+std::to_string(id)+") "+crewName(id);
+}
+void crewReport(MenuEntry*) {
+    ship::Crew now{};
+    if(!ship::crewRead(memory,now)) {
+        MessageBox("仲間データ不一致。\n港の仲間画面で確認してください。")(); return;
+    }
+    std::string msg="仲間ID：HEX（10進数）";
+    for(unsigned i=0;i<3;++i) {
+        msg+="\n"+std::to_string(i+1)+": "+crewLabel(now.id[i]);
+    }
+    MessageBox(msg)();
+}
+bool crewReady(ship::Crew &now) {
+    if(engine.armed) { MessageBox("先に自動反映を停止してください。")(); return false; }
+    if(crewJournal.fault) { MessageBox("書き込み確認に失敗しています。\nセーブせず再起動してください。")(); return false; }
+    if(!MessageBox("港の仲間変更画面でのみ実行。\nセーブに残る可能性があります。\n続けますか？",DialogType::DialogYesNo)()) return false;
+    if(!ship::crewRead(memory,now)) { MessageBox("仲間データ不一致：変更なし")(); return false; }
+    return true;
+}
+void crewResult(unsigned result) {
+    if(result==0) MessageBox("変更済み。仲間画面を開き直してください。\nまだセーブしないでください。")();
+    else if(result==1) MessageBox("データ不一致・重複などのため中止。\n書き込みはしていません。")();
+    else MessageBox("書き込み結果を確認できません。\n仲間変更を停止しました。\nセーブせず再起動してください。")();
+}
+void crewEdit(unsigned n) {
+    ship::Crew now{};
+    if(!crewReady(now)) return;
+    if(crewJournal.slot[n].active&&crewJournal.slot[n].applied!=now.id[n]) {
+        MessageBox("前回の変更後に値が変わっています。\nセーブせず再起動してください。")(); return;
+    }
+    Keyboard kb("仲間ID（16進数 01～FE）\n敵専用テスト済み：55\n現在："+crewLabel(now.id[n]));
+    kb.IsHexadecimal(true);
+    U id=now.id[n];
+    if(kb.Open(id,now.id[n])!=0) return;
+    if(!ship::crewInput(id)) { MessageBox("01～FEを入力してください。")(); return; }
+    if(id==now.id[n]) { MessageBox("変更なし")(); return; }
+    if(ship::crewDuplicate(now,n,id)) { MessageBox("同じIDの仲間は重複指定できません。")(); return; }
+    if(!ship::crewKnown(id)&&!MessageBox("未確認のIDです。\nフリーズやセーブ破損の恐れがあります。\n試しますか？",DialogType::DialogYesNo)()) return;
+    std::string msg=std::to_string(n+1)+"人目を変更します。\n"+crewLabel(now.id[n])+"\n → "+crewLabel(id)+"\nセーブしないでください。";
+    if(!MessageBox(msg,DialogType::DialogYesNo)()) return;
+    crewResult(crewJournal.change(memory,now,n,id));
+}
+void crew1(MenuEntry*) { crewEdit(0); }
+void crew2(MenuEntry*) { crewEdit(1); }
+void crew3(MenuEntry*) { crewEdit(2); }
+void crewRestore(MenuEntry*) {
+    ship::Crew now{};
+    if(!crewReady(now)) return;
+    Keyboard kb("復元する仲間枠",std::vector<std::string>{"1人目","2人目","3人目"});
+    int n=kb.Open();
+    if(n<0||n>=3) return;
+    const ship::CrewUndo &u=crewJournal.slot[n];
+    if(!u.active||now.id[n]!=u.applied) { MessageBox("復元できる変更がありません。\nまたは変更後のIDが一致しません。")(); return; }
+    if(!MessageBox(crewLabel(u.applied)+"\n → "+crewLabel(u.original)+"\n変更前に戻しますか？",DialogType::DialogYesNo)()) return;
+    crewResult(crewJournal.restore(memory,now,unsigned(n)));
+}
+void crewIds(MenuEntry*) {
+    MessageBox("ID一覧（16進数）\n0A ゴースト / 0D ガメゴン\n33 ミイホン / 35 ドラお\n36 スライバ\n55 敵専用（名前なし）\nその他のIDは未確認です。")();
+}
+
 void run(MenuEntry *e) {
     if(!engine.armed) { e->Disable(); return; }
     engine.tick(memory);
@@ -462,7 +604,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,1,6,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,1,7,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
     *m += new MenuEntry("こうげきを設定",nullptr,atk);
@@ -476,6 +618,14 @@ int main(void) {
     *m += new MenuEntry("装備画面に反映（自動取得）",nullptr,equipAuto);
     *m += new MenuEntry("装備画面に反映（手動）",nullptr,equipApply);
     *m += new MenuEntry("装備変更を戻す",nullptr,equipRestore);
+    MenuFolder *crew=new MenuFolder("仲間ID変更（試作）");
+    *crew += new MenuEntry("現在の仲間IDを確認",nullptr,crewReport);
+    *crew += new MenuEntry("1人目のIDを変更",nullptr,crew1);
+    *crew += new MenuEntry("2人目のIDを変更",nullptr,crew2);
+    *crew += new MenuEntry("3人目のIDを変更",nullptr,crew3);
+    *crew += new MenuEntry("仲間変更を戻す",nullptr,crewRestore);
+    *crew += new MenuEntry("確認済みID一覧",nullptr,crewIds);
+    *m += crew;
     runner=new MenuEntry("自動処理（操作不要）",run);
     *m += runner;
     m->Run();
