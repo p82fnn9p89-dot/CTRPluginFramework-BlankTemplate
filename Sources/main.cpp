@@ -976,15 +976,16 @@ static bool codeAllowed(U a,U size) {
     return size&&a>=CODE_MIN&&uint64_t(a)+size<=CODE_END;
 }
 struct CodeLiteral {U addr,value;unsigned rank;bool exec;};
-enum CodeKind { ARM_LITERAL,THUMB_LITERAL,ARM_ADR,THUMB_ADR,ARM_BUILD };
-struct CodeRef {U addr,target,literal,op,op2;unsigned kind,rank;};
+enum CodeKind { ARM_LITERAL,THUMB_LITERAL,ARM_ADR,THUMB_ADR,ARM_BUILD,ARM_INDEXED,ARM_FIXED_OFFSET };
+struct CodeRef {U addr,target,literal,op,op2,follow;unsigned kind,rank;};
 struct CodeReport {
     std::vector<CodeLiteral> literals;
     std::vector<CodeRef> refs;
     std::vector<U> textTargets;
     U runStart=0,runEnd=0;
     unsigned pages=0,unread=0,exec=0,secondUnread=0,rawTotal=0,refTotal=0,rawDropped=0,refDropped=0;
-    bool guards=false;
+    unsigned decoded=0,indexed=0;
+    bool guards=false,fallback=false;
 };
 static bool codePoolPtr(U v){return !(v&1)&&v>=0x00450000&&v<0x004B8000;}
 static unsigned codeRank(const CodeReport &d,U v) {
@@ -992,7 +993,8 @@ static unsigned codeRank(const CodeReport &d,U v) {
     if(!(v&3)&&v>=0x004C3148&&v<0x004C31BC)return 5;
     if(v==d.runStart&&v)return 3;
     if(!(v&3)&&v>=0x004C3100&&v<0x004C3200)return 2;
-    if(v==0x004C0000||v==0x004C1000||v==0x004C2000||v==0x004C3000)return 1;
+    // Broader candidate table addresses, not an assumption that the table starts here.
+    if(!(v&3)&&v>=0x004BFC00&&v<0x004C5000)return 1;
     return 0;
 }
 static U codeRor(U v,unsigned n){return n?(v>>n)|(v<<(32-n)):v;}
@@ -1035,12 +1037,14 @@ static bool codeArmBuild(U first,U second,U &dest) {
     }
     return false;
 }
-static void codeAddRef(CodeReport &d,U addr,U dest,U literal,U op,U op2,unsigned kind) {
+static void codeAddRef(CodeReport &d,U addr,U dest,U literal,U op,U op2,unsigned kind,U follow=0) {
     unsigned rank=codeRank(d,dest);
     if(!rank)return;
     ++d.refTotal;
-    CodeRef h{addr,dest,literal,op,op2,kind,rank};
-    if(d.refs.size()<256){d.refs.push_back(h);return;}
+    if(kind==ARM_INDEXED){rank+=10;++d.indexed;}
+    if(kind==ARM_FIXED_OFFSET)rank+=6;
+    CodeRef h{addr,dest,literal,op,op2,follow,kind,rank};
+    if(d.refs.size()<512){d.refs.push_back(h);return;}
     ++d.refDropped;
     auto it=std::min_element(d.refs.begin(),d.refs.end(),[](const CodeRef&a,const CodeRef&b){return a.rank<b.rank;});
     if(rank>it->rank)*it=h;
@@ -1048,6 +1052,30 @@ static void codeAddRef(CodeReport &d,U addr,U dest,U literal,U op,U op2,unsigned
 static const CodeLiteral *codeFindLiteral(const CodeReport &d,U addr) {
     auto it=std::lower_bound(d.literals.begin(),d.literals.end(),addr,[](const CodeLiteral &a,U b){return a.addr<b;});
     return it!=d.literals.end()&&it->addr==addr?&*it:nullptr;
+}
+// A second instruction may use a base loaded from a literal or built using
+// immediates. Scan only the next 4 words in the copied page. This does not
+// prove control flow or register liveness; record both addresses for review.
+static void codeFollow(CodeReport &d,const uint8_t *page,U start,unsigned i,
+                       U base,U literal,U first,unsigned reg) {
+    if(reg>=15||base<0x004BFC00||base>=0x004C5000||(base&3))return;
+    for(unsigned step=1;step<=4&&i+4*step+4<=4096;++step) {
+        unsigned off=i+4*step;U op=name32(page+off);
+        if((op>>28)==15)continue;
+        // LDR Rt,[Rn,Rm,LSL #2] (word-table lookup), condition may differ.
+        if((op&0x0FF00FF0)==0x07900100&&((op>>16)&15)==reg&&((op>>12)&15)!=15) {
+            codeAddRef(d,start+i,base,literal,first,op,ARM_INDEXED,start+off);
+            break;
+        }
+        // LDR immediate, positive offset, no writeback. Resolve actual slot.
+        if((op&0x0FF00000)==0x05900000&&((op>>16)&15)==reg&&((op>>12)&15)!=15) {
+            U dest=base+(op&0xFFF);
+            if(codeRank(d,dest)>=2)codeAddRef(d,start+i,dest,literal,first,op,ARM_FIXED_OFFSET,start+off);
+            break;
+        }
+        // Stop on a branch or a plausible destination-register overwrite.
+        if((op&0x0E000000)==0x0A000000||((op>>12)&15)==reg)break;
+    }
 }
 static void codeCollect(CodePages &r,CodeReport &d) {
     d=CodeReport{};
@@ -1057,7 +1085,7 @@ static void codeCollect(CodePages &r,CodeReport &d) {
     }
     d.guards=true;
     for(U a=0x004C3148;a<0x004C31BC;a+=4) {
-        U v;if(nativeWord(r,a,v)&&codePoolPtr(v)&&v!=NATIVE_DASH)d.textTargets.push_back(v);
+        U v;if(nativeWord(r,a,v)&&codePoolPtr(v)&&v!=NATIVE_DASH&&v!=0x004AFAFC)d.textTargets.push_back(v);
     }
     // Raw pointer continuity, not proof of actual table start.
     d.runStart=0x004C3148;d.runEnd=0x004C314C;
@@ -1070,7 +1098,7 @@ static void codeCollect(CodePages &r,CodeReport &d) {
     for(U p=CODE_MIN;p<CODE_END;p+=4096) {
         bool x=false;
         if(!r.page(p,page.data(),x)){++d.unread;continue;}
-        ++d.pages;if(x){++d.exec;exec[(p-CODE_MIN)/4096]=1;}
+        ++d.pages;exec[(p-CODE_MIN)/4096]=x?2:1;if(x)++d.exec;
         for(unsigned i=0;i<4096;i+=4) {
             U addr=p+i,val=name32(page.data()+i);
             // Exclude self-references from the known pointer table slots.
@@ -1083,23 +1111,36 @@ static void codeCollect(CodePages &r,CodeReport &d) {
             }
         }
     }
-    // Page order preserves literal-address sort. Decode only executable pages
-    // (ARM/Thumb interpretations are candidates; mode is not established).
+    // The v0.2.8 real-device report had zero execute bits despite plausible
+    // ARM words. If every execute bit is absent, analyze readable pages
+    // strictly below the observed character table area. No permission change.
+    d.fallback=d.exec==0;
     for(U p=CODE_MIN;p<CODE_END;p+=4096) {
-        if(!exec[(p-CODE_MIN)/4096])continue;
+        unsigned known=exec[(p-CODE_MIN)/4096];
+        if(d.fallback?(!known||p>=0x003F7000):(known!=2))continue;
         bool x=false;
-        if(!r.page(p,page.data(),x)||!x){++d.secondUnread;continue;}
+        if(!r.page(p,page.data(),x)||(!d.fallback&&!x)){++d.secondUnread;continue;}
+        ++d.decoded;
         for(unsigned i=0;i<4096;i+=4) {
             U addr=p+i,op=name32(page.data()+i),target;
             if(codeArmLiteral(op,addr,target)) {
                 auto l=codeFindLiteral(d,target);
-                if(l)codeAddRef(d,addr,l->value,target,op,0,ARM_LITERAL);
+                if(l) {
+                    codeAddRef(d,addr,l->value,target,op,0,ARM_LITERAL);
+                    codeFollow(d,page.data(),p,i,l->value,target,op,(op>>12)&15);
+                }
             }
-            if(codeArmAdr(op,addr,target))codeAddRef(d,addr,target,0,op,0,ARM_ADR);
+            if(codeArmAdr(op,addr,target)&&codeRank(d,target)) {
+                codeAddRef(d,addr,target,0,op,0,ARM_ADR);
+                codeFollow(d,page.data(),p,i,target,0,op,(op>>12)&15);
+            }
             // Adjacent instructions within page; never read beyond its copy.
             if(i+8<=4096) {
                 U op2=name32(page.data()+i+4);
-                if(codeArmBuild(op,op2,target))codeAddRef(d,addr,target,0,op,op2,ARM_BUILD);
+                if(codeArmBuild(op,op2,target)&&codeRank(d,target)) {
+                    codeAddRef(d,addr,target,0,op,op2,ARM_BUILD);
+                    codeFollow(d,page.data(),p,i+4,target,0,op2,(op2>>12)&15);
+                }
             }
         }
         for(unsigned i=0;i<4096;i+=2) {
@@ -2533,6 +2574,8 @@ static std::string codeKindName(unsigned kind) {
         case ship::THUMB_LITERAL:return "THUMB_LDR_LITERAL";
         case ship::ARM_ADR:return "ARM_ADR";
         case ship::THUMB_ADR:return "THUMB_ADR";
+        case ship::ARM_INDEXED:return "ARM_INDEXED_LOOKUP";
+        case ship::ARM_FIXED_OFFSET:return "ARM_FIXED_OFFSET";
         default:return "ARM_IMMEDIATE_PAIR";
     }
 }
@@ -2547,21 +2590,24 @@ static std::string codeContext(U a) {
     return out;
 }
 static std::string codeReportText(const ship::CodeReport &d) {
-    std::string out="Slime MoriMori 3 JP v0.2.8 - code reference diagnostic\nTITLE=000400000005C300\n";
+    std::string out="Slime MoriMori 3 JP v0.2.9 - code reference diagnostic\nTITLE=000400000005C300\n";
     out+="RANGE=00100000-004D0000 (end exclusive)\nANCHORS_OK=1\n";
     out+="POINTER_RUN="+hex8(d.runStart)+"-"+hex8(d.runEnd)+" (raw continuity, bounds may clip)\n";
     out+="READ_PAGES="+std::to_string(d.pages)+" SKIPPED="+std::to_string(d.unread)+
-        " EXEC_PAGES="+std::to_string(d.exec)+" EXEC_RECHECK_FAILED="+std::to_string(d.secondUnread)+"\n";
+        " EXEC_PAGES="+std::to_string(d.exec)+" DECODED_PAGES="+std::to_string(d.decoded)+
+        " RECHECK_FAILED="+std::to_string(d.secondUnread)+"\n";
+    out+="MODE="+std::string(d.fallback?"READABLE_FALLBACK_BELOW_003F7000":"EXEC_FLAG_ONLY")+"\n";
+    out+="BROAD_TABLE=004BFC00-004C5000 (candidate) INDEXED_LOOKUPS="+std::to_string(d.indexed)+"\n";
     out+="RAW_TOTAL="+std::to_string(d.rawTotal)+" RAW_SAVED_FOR_LOOKUP="+std::to_string(d.literals.size())+
         " RAW_DROPPED="+std::to_string(d.rawDropped)+"\n";
     out+="CODE_TOTAL="+std::to_string(d.refTotal)+" CODE_SAVED="+std::to_string(d.refs.size())+
         " CODE_DROPPED="+std::to_string(d.refDropped)+"\n";
-    out+="Ranks: 5 tactic slots, 4 tactic text targets, 3 candidate run start, 2 near slots, 1 broad bases.\n";
-    out+="ARM/Thumb mode unverified; data in executable pages can produce false positives.\n";
-    out+="CODE: address kind target literal instruction instruction2 rank context (words from aligned address-16)\n";
+    out+="Ranks: 5 tactic slots, 4 tactic text targets, 3 candidate run start, 2 near slots, 1 broad table. +10 indexed LDR, +6 fixed offset LDR.\n";
+    out+="ARM/Thumb mode and control flow unverified; data in readable pages can produce false positives.\n";
+    out+="CODE: address kind target literal instruction instruction2 rank follow context (words from aligned address-16)\n";
     for(const auto &h:d.refs) {
         out+=hex8(h.addr)+" "+codeKindName(h.kind)+" "+hex8(h.target)+" "+hex8(h.literal)+" "+
-            hex8(h.op)+" "+hex8(h.op2)+" rank="+std::to_string(h.rank)+" "+codeContext(h.addr)+"\n";
+            hex8(h.op)+" "+hex8(h.op2)+" rank="+std::to_string(h.rank)+" follow="+hex8(h.follow)+" "+codeContext(h.addr)+"\n";
     }
     auto raw=d.literals;
     std::stable_sort(raw.begin(),raw.end(),[](const ship::CodeLiteral&a,const ship::CodeLiteral&b){return a.rank>b.rank;});
@@ -2578,7 +2624,7 @@ void tacticCodeExport(MenuEntry*) {
     if(!nameDiagnosticReady(false))return;
     std::string filename,path;
     for(unsigned i=0;i<100;++i) {
-        char n[32];std::snprintf(n,sizeof(n),"tactic_code_%02u.txt",i);
+        char n[32];std::snprintf(n,sizeof(n),"tactic_code2_%02u.txt",i);
         filename=n;path="/luma/plugins/000400000005C300/"+filename;
         int exists=File::Exists(path);
         if(exists==0)break;
@@ -2592,7 +2638,7 @@ void tacticCodeExport(MenuEntry*) {
     if(tableSave(path,codeReportText(report))) {
         MessageBox msg("TXT保存成功\n"+filename+"\n命令候補 "+std::to_string(report.refTotal)+
             " / 生参照 "+std::to_string(report.rawTotal)+"\n実行ページ "+std::to_string(report.exec)+
-            " / 未読 "+std::to_string(report.unread)+"\n候補・未確定");msg();
+            " / 解析 "+std::to_string(report.decoded)+"\n索引候補 "+std::to_string(report.indexed)+"\n候補・未確定");msg();
     } else MessageBox("TXT保存失敗。途中ファイルが残る場合があります。")();
 }
 
@@ -2710,7 +2756,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,2,8,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,2,9,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
