@@ -228,8 +228,50 @@ static bool crewRead(Memory &m,Crew &c) {
     return true;
 }
 static bool crewInput(U id) { return id>=1&&id<=0xFE; }
+// Confirmed offline on the user's 3DS; not a complete game character table.
+static bool enemyKnown(U id) {
+    return id==0x48||id==0x4C||id==0x54||id==0x55||id==0x56;
+}
 static bool crewKnown(U id) {
-    return id==0x0A||id==0x0D||id==0x33||id==0x35||id==0x36||id==0x55;
+    return id==0x0A||id==0x0D||id==0x33||id==0x35||id==0x36||enemyKnown(id);
+}
+static bool historicalCandidate(U id) {
+    return id==0x49||id==0x01||id==0x18||id==0x1B;
+}
+static const char *crewName(U id) {
+    switch(id) {
+        case 0x00: return "00（選択不可）";
+        case 0x0A: return "ゴースト";
+        case 0x0D: return "ガメゴン";
+        case 0x33: return "ミイホン";
+        case 0x35: return "ドラお";
+        case 0x36: return "スライバ";
+        case 0x48: return "敵専用48";
+        case 0x4C: return "敵専用4C";
+        case 0x54: return "敵専用54";
+        case 0x55: return "敵専用55";
+        case 0x56: return "敵専用56";
+        case 0xFF: return "FF（選択不可）";
+        default: return "名前未確認";
+    }
+}
+static bool aliasValid(const std::string &name) {
+    if(name.empty()||name.size()>16) return false;
+    bool meaningful=false;
+    for(unsigned char c:name) {
+        if(c<32||c>126) return false;
+        if(c!=' ') meaningful=true;
+    }
+    return meaningful;
+}
+// Return at most 16 entries per page, including every candidate 01..FE.
+static std::vector<U> catalogPage(unsigned page) {
+    std::vector<U> ids;
+    if(page>=16) return ids;
+    U first=U(page)*16;
+    for(U id=first;id<first+16;++id)
+        if(crewInput(id)) ids.push_back(id);
+    return ids;
 }
 static bool crewDuplicate(const Crew &c,unsigned slot,U id) {
     for(unsigned i=0;i<3;++i) if(i!=slot&&c.id[i]==id) return true;
@@ -573,19 +615,11 @@ static std::string crewHex(U id) {
     char buf[12]; std::snprintf(buf,sizeof(buf),"%02lX",(unsigned long)id);
     return std::string(buf);
 }
-static const char *crewName(U id) {
-    switch(id) {
-        case 0x0A: return "ゴースト";
-        case 0x0D: return "ガメゴン";
-        case 0x33: return "ミイホン";
-        case 0x35: return "ドラお";
-        case 0x36: return "スライバ";
-        case 0x55: return "敵専用（名前なし）";
-        default: return "未確認";
-    }
-}
+// Session-only plugin labels. Never write names into the game's memory.
+static std::string aliases[256];
 static std::string crewLabel(U id) {
-    return crewHex(id)+" ("+std::to_string(id)+") "+crewName(id);
+    std::string name=(id<=0xFF&&!aliases[id].empty())?aliases[id]:ship::crewName(id);
+    return crewHex(id)+" ("+std::to_string(id)+") "+name;
 }
 void crewReport(MenuEntry*) {
     ship::Crew now{};
@@ -628,7 +662,7 @@ static bool crewApplyId(const ship::Crew &now,unsigned n,U id) {
 void crewEdit(unsigned n) {
     ship::Crew now{};
     if(!crewReady(now)) return;
-    Keyboard kb("仲間ID（16進数 01～FE）\n敵専用テスト済み：55\n現在："+crewLabel(now.id[n]));
+    Keyboard kb("仲間ID（16進数 01～FE）\n敵専用テスト済み：48/4C/54/55/56\n現在："+crewLabel(now.id[n]));
     kb.IsHexadecimal(true);
     U id=now.id[n];
     if(kb.Open(id,now.id[n])!=0) return;
@@ -648,11 +682,54 @@ void crewRestore(MenuEntry*) {
     if(!MessageBox(crewLabel(u.applied)+"\n → "+crewLabel(u.original)+"\n変更前に戻しますか？",DialogType::DialogYesNo)()) return;
     crewResult(crewJournal.restore(memory,now,unsigned(n)));
 }
-void crewIds(MenuEntry*) {
-    MessageBox("ID一覧（16進数）\n0A ゴースト / 0D ガメゴン\n33 ミイホン / 35 ドラお\n36 スライバ\n55 敵専用（名前なし）\nその他のIDは未確認です。")();
-}
-
 ship::EnemyLog enemyLog;
+static std::string catalogLabel(U id) {
+    std::string label=crewLabel(id);
+    if(ship::crewKnown(id)) label+=" [確認済]";
+    else if(enemyLog.seen[id]||ship::historicalCandidate(id)) label+=" [敵候補]";
+    else label+=" [未検証]";
+    return label;
+}
+static bool pickCatalog(U &selected,unsigned mode) {
+    std::vector<U> ids;
+    if(mode==2) {
+        std::vector<std::string> pages;
+        for(unsigned p=0;p<16;++p) {
+            std::vector<U> page=ship::catalogPage(p);
+            pages.push_back(crewHex(page.front())+" - "+crewHex(page.back()));
+        }
+        Keyboard pagePicker("ID範囲（存在未確認の値も含む）",pages);
+        int page=pagePicker.Open();
+        if(page<0||page>=16) return false;
+        ids=ship::catalogPage(unsigned(page));
+    } else {
+        for(U id=1;id<=0xFE;++id) {
+            if(mode==0&&ship::crewKnown(id)) ids.push_back(id);
+            if(mode==1&&(ship::enemyKnown(id)||ship::historicalCandidate(id)||enemyLog.seen[id])) ids.push_back(id);
+        }
+    }
+    if(ids.empty()) return false;
+    std::vector<std::string> choices;
+    for(U id:ids) choices.push_back(catalogLabel(id));
+    Keyboard picker("ID：HEX（10進数）・確認状態",choices);
+    int n=picker.Open();
+    if(n<0||unsigned(n)>=ids.size()) return false;
+    selected=ids[n];
+    return true;
+}
+static void catalogDetail(U id) {
+    std::string msg=crewLabel(id);
+    if(ship::enemyKnown(id)) msg+="\n敵専用：味方動作確認済み";
+    else if(ship::crewKnown(id)) msg+="\n通常仲間：確認済み";
+    else if(enemyLog.seen[id]||ship::historicalCandidate(id)) msg+="\n敵側取得候補：味方未検証";
+    else msg+="\n存在・味方動作とも未確認";
+    if(id<=0xFF&&!aliases[id].empty()) msg+="\n表示名は仮名（起動中のみ）";
+    MessageBox box(msg); box();
+}
+void crewIds(MenuEntry*) {
+    U id;
+    if(pickCatalog(id,0)) catalogDetail(id);
+}
 static std::string enemyLabel(U id) {
     std::string label=crewLabel(id);
     if(id==0||id==0xFF) label+="（コピー不可）";
@@ -696,19 +773,42 @@ void enemyCopy(MenuEntry*) {
     if(n<0||n>=4) return;
     copySelected(enemyLog.latest.id[n]);
 }
+static bool chooseCatalog(U &id) {
+    Keyboard kb("一覧の種類",std::vector<std::string>{
+        "動作確認済み", "敵専用・敵側取得候補", "全ID候補（01～FE）"});
+    int mode=kb.Open();
+    return mode>=0&&mode<3&&pickCatalog(id,unsigned(mode));
+}
 void crewCatalog(MenuEntry*) {
-    std::vector<U> ids;
-    std::vector<std::string> choices;
-    for(U id=1;id<=0xFE;++id) {
-        if(!ship::crewKnown(id)&&!enemyLog.seen[id]) continue;
-        ids.push_back(id);
-        choices.push_back(crewLabel(id)+(enemyLog.seen[id]?" [敵側取得]":""));
-    }
-    Keyboard kb("ID一覧（取得分は再起動で消去）",choices);
-    int n=kb.Open();
-    if(n<0||unsigned(n)>=ids.size()) return;
-    if(!MessageBox("選択したID："+crewLabel(ids[n])+"\n港の仲間枠へコピーしますか？",DialogType::DialogYesNo)()) return;
-    copySelected(ids[n]);
+    U id;
+    if(!chooseCatalog(id)) return;
+    catalogDetail(id);
+    if(!MessageBox("選択したID："+crewLabel(id)+"\n港の仲間枠へコピーしますか？",DialogType::DialogYesNo)()) return;
+    copySelected(id);
+}
+void crewBrowse(MenuEntry*) {
+    U id;
+    if(chooseCatalog(id)) catalogDetail(id);
+}
+void crewAlias(MenuEntry*) {
+    U id;
+    if(!chooseCatalog(id)) return;
+    Keyboard action("表示名："+crewLabel(id),std::vector<std::string>{
+        "仮名を入力（英数字）", "仮名を解除"});
+    int n=action.Open();
+    if(n==1) aliases[id].clear();
+    else if(n==0) {
+        Keyboard kb("プラグイン内の仮名（半角16文字まで）");
+        kb.SetMaxLength(16);
+        std::string name;
+        if(kb.Open(name)!=0) return;
+        if(!ship::aliasValid(name)) {
+            MessageBox("半角の英数字・記号で入力してください。")(); return;
+        }
+        aliases[id]=name;
+    } else return;
+    std::string msg=crewLabel(id)+"\nプラグイン内だけの表示です。\n再起動で仮名は消えます。";
+    MessageBox box(msg); box();
 }
 
 void run(MenuEntry *e) {
@@ -722,7 +822,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,1,8,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,1,9,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
     *m += new MenuEntry("こうげきを設定",nullptr,atk);
@@ -747,6 +847,8 @@ int main(void) {
     *crew += new MenuEntry("最後に取得した敵ID",nullptr,enemyLast);
     *crew += new MenuEntry("取得した敵IDを仲間にコピー",nullptr,enemyCopy);
     *crew += new MenuEntry("ID一覧から仲間を選ぶ",nullptr,crewCatalog);
+    *crew += new MenuEntry("全ID一覧を確認（読み取りのみ）",nullptr,crewBrowse);
+    *crew += new MenuEntry("表示名の仮登録（起動中のみ）",nullptr,crewAlias);
     *m += crew;
     runner=new MenuEntry("自動処理（操作不要）",run);
     *m += runner;
