@@ -7,6 +7,7 @@
 #include <vector>
 #include <climits>
 #include <cstdio>
+#include <utility>
 #ifndef SHIP_HOST_TEST
 #include "CTRPluginFramework.hpp"
 #include <3ds.h>
@@ -273,6 +274,124 @@ static std::vector<U> catalogPage(unsigned page) {
         if(crewInput(id)) ids.push_back(id);
     return ids;
 }
+// Read-only name diagnostics. No writer or protection-change API.
+struct NameReader {
+    virtual bool read(U a,void *out,U size)=0;
+    virtual ~NameReader() {}
+};
+constexpr U NAME_STATIC_MIN=0x003E0000, NAME_STATIC_END=0x004B0000;
+constexpr U NAME_RAM_MIN=0x08170000, NAME_RAM_END=0x08230000;
+constexpr U NAME_LAYOUT_MIN=0x081F0000, NAME_LAYOUT_END=0x08230000;
+constexpr U NAME_STRIDE=0xDC0;
+static uint16_t name16(const uint8_t *p) {
+    return uint16_t(p[0])|(uint16_t(p[1])<<8);
+}
+static U name32(const uint8_t *p) {
+    return U(name16(p))|(U(name16(p+2))<<16);
+}
+struct NameKey { U id; unsigned length; uint16_t text[4]; };
+static const NameKey nameKeys[]={
+    {0x0A,4,{0x30B4,0x30FC,0x30B9,0x30C8}},
+    {0x0D,4,{0x30AC,0x30E1,0x30B4,0x30F3}},
+    {0x33,4,{0x30DF,0x30A4,0x30DB,0x30F3}},
+    {0x35,3,{0x30C9,0x30E9,0x304A,0}},
+    {0x36,4,{0x30B9,0x30E9,0x30A4,0x30D0}}
+};
+static constexpr unsigned NAME_KEYS=sizeof(nameKeys)/sizeof(nameKeys[0]);
+static bool nameMatch(const uint8_t *p,const NameKey &key) {
+    for(unsigned j=0;j<key.length;++j) if(name16(p+j*2)!=key.text[j]) return false;
+    return true;
+}
+struct NameHit { U address; uint16_t next; bool hasNext; };
+struct NameResults {
+    std::vector<NameHit> hits[NAME_KEYS];
+    unsigned total[NAME_KEYS]{},zero[NAME_KEYS]{};
+    unsigned scanned=0,skipped=0;
+};
+constexpr unsigned NAME_HIT_CAP=128;
+// Every 2-byte-aligned spelling, including occurrences crossing a page boundary.
+// Only the two observed bounded ranges, no reads from kernel or GPU registers.
+static void nameScanRange(NameReader &r,U start,U end,NameResults &result) {
+    if(!((start==NAME_STATIC_MIN&&end==NAME_STATIC_END)||
+         (start==NAME_RAM_MIN&&end==NAME_RAM_END))) return;
+    std::vector<uint8_t> bytes(4096+10);
+    for(U a=start;a<end;a+=4096) {
+        if(!r.read(a,bytes.data(),4096)) { ++result.skipped; continue; }
+        ++result.scanned;
+        unsigned available=4096;
+        if(a+4096<end&&r.read(a+4096,bytes.data()+4096,10)) available+=10;
+        for(unsigned i=0;i<4096;i+=2) {
+            for(unsigned k=0;k<NAME_KEYS;++k) {
+                const NameKey &key=nameKeys[k];
+                unsigned len=key.length*2;
+                if(i+len>available||!nameMatch(bytes.data()+i,key)) continue;
+                bool has=i+len+2<=available;
+                uint16_t next=has?name16(bytes.data()+i+len):0;
+                ++result.total[k];
+                if(has&&!next) ++result.zero[k];
+                if(result.hits[k].size()<NAME_HIT_CAP)
+                    result.hits[k].push_back(NameHit{a+i,next,has});
+            }
+        }
+    }
+}
+struct NameSlot {
+    U address,length,nextObject,linkedA,linkedB;
+    uint16_t chars[9];
+};
+static bool readNameSlot(NameReader &r,U n,NameSlot &s) {
+    if((n&3)||n<NAME_LAYOUT_MIN+0x18||n>NAME_LAYOUT_END-0x38) return false;
+    uint8_t b[0x50];
+    if(!r.read(n-0x18,b,sizeof(b))) return false;
+    // Two observed allocator headers, size, self-relative links and capacity.
+    if(name32(b+4)!=n+0x24||name32(b+8)!=0x5544||
+       name32(b+0xC)!=0x14||name32(b+0x14)!=n+0x14||
+       name32(b+0x2C)!=0x5544||name32(b+0x30)!=0xC14||
+       name32(b+0x34)!=n-0x10||name32(b+0x3C)!=8||
+       name32(b+0x38)!=n+0xC38) return false;
+    U length=name32(b+0x40);
+    if((length>>16)!=0xFFFF||(length&0xFFFF)>8) return false;
+    length &= 0xFFFF;
+    s.address=n; s.length=length;
+    s.nextObject=name32(b+0x38);
+    s.linkedA=name32(b+0x48); s.linkedB=name32(b+0x4C);
+    for(unsigned i=0;i<9;++i) s.chars[i]=name16(b+0x18+i*2);
+    if(s.chars[length]!=0) return false;
+    for(unsigned i=0;i<length;++i) if(!s.chars[i]) return false;
+    return true;
+}
+static bool nameSlotMatches(const NameSlot &s,U id) {
+    for(const auto &key:nameKeys) if(key.id==id) {
+        if(s.length!=key.length) return false;
+        for(unsigned i=0;i<key.length;++i) if(s.chars[i]!=key.text[i]) return false;
+        return true;
+    }
+    if(enemyKnown(id)) return s.length==1&&s.chars[0]==0x2D;
+    return false;
+}
+struct NameLayout { NameSlot slots[3]; unsigned matches=0; unsigned skipped=0; };
+static NameLayout findNameLayout(NameReader &r,const Crew &c) {
+    NameLayout out{};
+    std::vector<uint8_t> page(4096);
+    for(U a=NAME_LAYOUT_MIN;a<NAME_LAYOUT_END;a+=4096) {
+        if(!r.read(a,page.data(),4096)) { ++out.skipped; continue; }
+        for(unsigned i=0;i<4096;i+=4) {
+            if(name32(page.data()+i)!=0x5544) continue;
+            U n=a+i+0x10; // first allocation header
+            if(n+2*NAME_STRIDE>NAME_LAYOUT_END-0x38) continue;
+            NameSlot s[3]{};
+            bool good=true;
+            for(unsigned j=0;j<3;++j) {
+                if(!readNameSlot(r,n+j*NAME_STRIDE,s[j])||
+                   !nameSlotMatches(s[j],c.id[j])) { good=false; break; }
+            }
+            if(!good) continue;
+            if(++out.matches==1) for(unsigned j=0;j<3;++j) out.slots[j]=s[j];
+        }
+    }
+    return out;
+}
+
 static bool crewDuplicate(const Crew &c,unsigned slot,U id) {
     for(unsigned i=0;i<3;++i) if(i!=slot&&c.id[i]==id) return true;
     return false;
@@ -811,6 +930,140 @@ void crewAlias(MenuEntry*) {
     MessageBox box(msg); box();
 }
 
+// Dedicated read-only reader. The game must be paused, pages already readable.
+// Never call CheckAddress/ProtectRegion for this path; no permission changes.
+class GameNameReader final: public ship::NameReader {
+public:
+    bool read(U a,void *out,U size) override {
+        if(!size||!out||!Process::IsPaused()) return false;
+        uint64_t end=uint64_t(a)+size;
+        if(!((a>=ship::NAME_STATIC_MIN&&end<=ship::NAME_STATIC_END)||
+             (a>=ship::NAME_RAM_MIN&&end<=ship::NAME_RAM_END))) return false;
+        MemInfo info; PageInfo page;
+        if(R_FAILED(svcQueryMemory(&info,&page,a))) return false;
+        if(!(static_cast<U>(info.perm)&1)||a<info.base_addr||
+           end>uint64_t(info.base_addr)+info.size) return false;
+        // The plugin executes inside the game address space (CTRPF).
+        // The whole requested span has been checked for read permission.
+        std::memcpy(out,reinterpret_cast<const void*>(uintptr_t(a)),size);
+        return true;
+    }
+};
+GameNameReader nameMemory;
+ship::NameResults nameResults;
+ship::NameLayout lastNameLayout{};
+ship::Crew nameLayoutCrew{};
+bool nameScanReady=false, nameLayoutReady=false;
+static bool nameDiagnosticReady(bool roster,ship::Crew *c=nullptr) {
+    if(engine.armed) { MessageBox("先に自動反映を停止してください。")(); return false; }
+    if(!Process::IsPaused()) { MessageBox("ゲーム停止状態を確認できません。診断を中止します。")(); return false; }
+    if(roster&&(!c||!ship::crewRead(memory,*c))) {
+        MessageBox("港の仲間編成画面で実行してください。")(); return false;
+    }
+    return true;
+}
+static std::string hex16(uint16_t v) {
+    char buf[8]; std::snprintf(buf,sizeof(buf),"%04X",unsigned(v)); return std::string(buf);
+}
+static std::string layoutSummary(const ship::NameLayout &l,const ship::Crew &c) {
+    std::string msg="名前表示診断：候補 "+std::to_string(l.matches);
+    if(l.matches==1) {
+        for(unsigned i=0;i<3;++i)
+            msg+="\n"+std::to_string(i+1)+": "+crewHex(c.id[i])+" "+hex8(l.slots[i].address)+
+                 " 長さ"+std::to_string(l.slots[i].length);
+    } else msg+="\n一意に特定できません";
+    msg+="\n未読ページ: "+std::to_string(l.skipped)+"\n書き込みなし";
+    return msg;
+}
+void diagnoseNames(MenuEntry*) {
+    ship::Crew c{};
+    if(!nameDiagnosticReady(true,&c)) return;
+    if(!MessageBox("港の仲間編成画面で実行してください。\n確認済みの3人を編成すると解析できます。\n読み取りのみ実行しますか？",DialogType::DialogYesNo)()) return;
+    if(!nameDiagnosticReady(true,&c)) return;
+    lastNameLayout=ship::findNameLayout(nameMemory,c);
+    nameLayoutCrew=c;
+    nameLayoutReady=true;
+    std::string msg=layoutSummary(lastNameLayout,c);
+    MessageBox box(msg); box();
+}
+void diagnoseNameDetail(MenuEntry*) {
+    if(!nameLayoutReady||lastNameLayout.matches!=1) {
+        MessageBox("先に3人の表示名診断を実行してください。")(); return;
+    }
+    Keyboard kb("前回の表示名診断",std::vector<std::string>{"1人目","2人目","3人目"});
+    int n=kb.Open();
+    if(n<0||n>=3) return;
+    const ship::NameSlot &s=lastNameLayout.slots[n];
+    std::string msg=crewLabel(nameLayoutCrew.id[n])+"\n名前: "+hex8(s.address)+" / "+std::to_string(s.length)+"文字";
+    msg+="\nUTF16:";
+    for(unsigned i=0;i<=s.length;++i) {
+        if(i%4==0) msg+="\n";
+        msg+=hex16(s.chars[i])+" ";
+    }
+    msg+="\n参照: "+hex8(s.nextObject)+"\nA: "+hex8(s.linkedA)+" B: "+hex8(s.linkedB);
+    MessageBox box(msg); box();
+}
+static void nameScanSummary() {
+    if(!nameScanReady) { MessageBox("先に名前候補を探索してください。")(); return; }
+    std::string msg="完全一致 / 直後0000";
+    for(unsigned k=0;k<ship::NAME_KEYS;++k)
+        msg+="\n"+std::string(ship::crewName(ship::nameKeys[k].id))+": "+
+             std::to_string(nameResults.total[k])+" / "+std::to_string(nameResults.zero[k]);
+    msg+="\n読取頁:"+std::to_string(nameResults.scanned)+" 未読:"+std::to_string(nameResults.skipped);
+    MessageBox box(msg); box();
+}
+void scanNameSources(MenuEntry*) {
+    ship::Crew c{};
+    if(!nameDiagnosticReady(true,&c)) return;
+    if(!MessageBox("既知5名の完全一致を探索します。\n約1.6MBの限定領域を読み取ります。\n数秒かかる場合があります。\n実行しますか？",DialogType::DialogYesNo)()) return;
+    if(!nameDiagnosticReady(true,&c)) return;
+    ship::NameResults result{};
+    ship::nameScanRange(nameMemory,ship::NAME_STATIC_MIN,ship::NAME_STATIC_END,result);
+    ship::nameScanRange(nameMemory,ship::NAME_RAM_MIN,ship::NAME_RAM_END,result);
+    nameResults=std::move(result);
+    nameScanReady=true;
+    nameScanSummary();
+}
+void showNameScan(MenuEntry*) { nameScanSummary(); }
+void showNameHit(MenuEntry*) {
+    if(!nameDiagnosticReady(false)) return;
+    if(!nameScanReady) { MessageBox("先に名前候補を探索してください。")(); return; }
+    std::vector<std::string> cats;
+    for(unsigned k=0;k<ship::NAME_KEYS;++k)
+        cats.push_back(std::string(ship::crewName(ship::nameKeys[k].id))+" "+std::to_string(nameResults.total[k])+"件");
+    Keyboard picker("名前を選択",cats);
+    int k=picker.Open();
+    if(k<0||unsigned(k)>=ship::NAME_KEYS) return;
+    const auto &hits=nameResults.hits[k];
+    if(hits.empty()) { MessageBox("候補なし")(); return; }
+    std::vector<unsigned> order;
+    // Zero-terminated candidates first, but not proof of name source.
+    for(unsigned pass=0;pass<2;++pass) for(unsigned i=0;i<hits.size();++i)
+        if((hits[i].hasNext&&hits[i].next==0)==(pass==0)) order.push_back(i);
+    std::vector<std::string> items;
+    for(unsigned i:order) {
+        const auto &h=hits[i];
+        items.push_back(hex8(h.address)+" "+(h.hasNext?"後:"+hex16(h.next):"後:未読"));
+    }
+    Keyboard list("名前候補（0000優先・最大128件）",items);
+    int n=list.Open();
+    if(n<0||unsigned(n)>=order.size()) return;
+    const ship::NameHit &h=hits[order[n]];
+    const ship::NameKey &key=ship::nameKeys[k];
+    uint8_t data[24]{};
+    if(!nameMemory.read(h.address-8,data,24)||!ship::nameMatch(data+8,key)) {
+        MessageBox("現在のデータと一致しないか、周辺が読めません。\n再探索してください。")(); return;
+    }
+    std::string msg=hex8(h.address)+" "+ship::crewName(key.id)+"\n前:";
+    for(unsigned i=0;i<4;++i) msg+=" "+hex16(ship::name16(data+i*2));
+    msg+="\n名:";
+    for(unsigned i=0;i<key.length;++i) msg+=" "+hex16(ship::name16(data+8+i*2));
+    msg+="\n後:";
+    for(unsigned i=0;i<4;++i) msg+=" "+hex16(ship::name16(data+8+key.length*2+i*2));
+    msg+="\n名前の参照元かは未確認";
+    MessageBox box(msg); box();
+}
+
 void run(MenuEntry *e) {
     if(!engine.armed) { e->Disable(); return; }
     engine.tick(memory);
@@ -822,7 +1075,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,1,9,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,2,0,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
     *m += new MenuEntry("こうげきを設定",nullptr,atk);
@@ -849,6 +1102,13 @@ int main(void) {
     *crew += new MenuEntry("ID一覧から仲間を選ぶ",nullptr,crewCatalog);
     *crew += new MenuEntry("全ID一覧を確認（読み取りのみ）",nullptr,crewBrowse);
     *crew += new MenuEntry("表示名の仮登録（起動中のみ）",nullptr,crewAlias);
+    MenuFolder *names=new MenuFolder("名前データ診断（読取のみ）");
+    *names += new MenuEntry("3人の表示名を診断",nullptr,diagnoseNames);
+    *names += new MenuEntry("表示名診断の詳細",nullptr,diagnoseNameDetail);
+    *names += new MenuEntry("名前の参照元候補を探索",nullptr,scanNameSources);
+    *names += new MenuEntry("探索結果の集計",nullptr,showNameScan);
+    *names += new MenuEntry("名前候補のアドレス・周辺",nullptr,showNameHit);
+    *crew += names;
     *m += crew;
     runner=new MenuEntry("自動処理（操作不要）",run);
     *m += runner;
