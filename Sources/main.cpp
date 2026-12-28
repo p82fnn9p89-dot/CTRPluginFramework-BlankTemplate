@@ -490,12 +490,12 @@ static bool tacticReadAllowed(U a,U size) {
 struct TacticCandidate { U addr; uint8_t a,b; };
 constexpr unsigned TACTIC_CAP=32768;
 struct TacticDiff {
-    unsigned phase=0, unread=0, overflow=0;
+    unsigned phase=0, unread=0, overflow=0, controls=0;
     U start=0,end=0;
     std::vector<uint8_t> baseline,valid;
     std::vector<TacticCandidate> hits;
     void reset() {
-        phase=unread=overflow=0; start=end=0;
+        phase=unread=overflow=controls=0; start=end=0;
         std::vector<uint8_t>().swap(baseline); std::vector<uint8_t>().swap(valid);
         std::vector<TacticCandidate>().swap(hits);
     }
@@ -512,7 +512,7 @@ struct TacticDiff {
         phase=1; return true;
     }
     bool compare(NameReader &r) {
-        if(!phase||phase>=4) return false;
+        if(!phase||phase==UINT_MAX) return false;
         unread=0;
         uint8_t page[4096];
         if(phase==1) {
@@ -527,17 +527,28 @@ struct TacticDiff {
             std::vector<uint8_t>().swap(baseline); std::vector<uint8_t>().swap(valid);
             if(overflow) { hits.clear(); phase=0; return false; }
         } else {
-            // Sorted addresses; read each page once. Keep only exact reversible transitions.
-            U prev=0; bool good=false; size_t kept=0;
-            for(const auto &c:hits) {
-                U p=c.addr&~U(0xFFF);
-                if(p!=prev) {prev=p;good=r.read(p,page,4096);if(!good)++unread;}
-                if(good&&page[c.addr-p]==(phase==2?c.a:c.b)) hits[kept++]=c;
-            }
-            hits.resize(kept);
+            filter(r,(phase%2)==0); // even phase currently B, next is A
         }
         ++phase; return true;
     }
+    void filter(NameReader &r,bool expectA) {
+        uint8_t page[4096];
+        U prev=0; bool good=false; size_t kept=0;
+        unread=0;
+        for(const auto &c:hits) {
+            U p=c.addr&~U(0xFFF);
+            if(p!=prev) {prev=p;good=r.read(p,page,4096);if(!good)++unread;}
+            if(good&&page[c.addr-p]==(expectA?c.a:c.b)) hits[kept++]=c;
+        }
+        hits.resize(kept);
+    }
+    bool control(NameReader &r) {
+        if(phase<2) return false;
+        filter(r,(phase%2)==1); // same tactic as recorded, no switch
+        ++controls; return true;
+    }
+    bool currentA() const { return (phase%2)==1; }
+
 };
 
 struct NameHit { U address; uint16_t next; bool hasNext; };
@@ -1553,7 +1564,7 @@ static void battleTacticStep(unsigned phase) {
     msg+="\n未読ページ: "+std::to_string(battleDiff.unread)+"\n";
     if(phase==1) msg+="同じ仲間を作戦1に戻して比較2。";
     else if(phase==2) msg+="同じ仲間を作戦2へ変更して比較3。";
-    else msg+="再現した変化候補です。\n候補一覧を確認してください。";
+    else msg+="次は同じ作戦のまま対照比較、または追加切替比較。\n現在の記録：作戦"+std::string(battleDiff.currentA()?"1":"2");
     MessageBox box(msg); box();
 }
 void battleTacticB(MenuEntry*) {battleTacticStep(1);}
@@ -1577,6 +1588,90 @@ void battleTacticList(MenuEntry*) {
     Keyboard kb("作戦1 → 2 の変化候補 / 未確定",labels);
     kb.Open();
 }
+
+static bool repeatStampReady() {
+    TacticStamp b{};
+    if(!battleTacticStamp(b)) return false;
+    if(!tacticSameStamp(battleStamp,b)) {
+        battleDiff.reset(); MessageBox("戦闘データが変わりました。最初から記録してください。")(); return false;
+    }
+    return true;
+}
+static std::string tacticState() {
+    unsigned small=0;
+    for(const auto &c:battleDiff.hits) if((c.a==0&&c.b==1)||(c.a==1&&c.b==0)) ++small;
+    std::string msg="候補 "+std::to_string(battleDiff.hits.size())+"件";
+    msg+="\n00/01往復 "+std::to_string(small)+"件（未確定）";
+    msg+="\n切替比較 "+std::to_string(battleDiff.phase-1)+"回 / 対照 "+std::to_string(battleDiff.controls)+"回";
+    msg+="\n未読ページ "+std::to_string(battleDiff.unread);
+    msg+="\n記録中の作戦："+std::string(battleDiff.currentA()?"1":"2");
+    return msg;
+}
+void battleTacticMore(MenuEntry*) {
+    if(battleDiff.phase<4||battleDiff.hits.empty()) { MessageBox("先に1～4の比較を完了してください。候補0件なら別帯域へ。")();return; }
+    std::string msg="同じ仲間を作戦"+std::string(battleDiff.currentA()?"2":"1")+"へ切り替え、作戦画面を閉じましたか？";
+    if(!MessageBox(msg,DialogType::DialogYesNo)()||!repeatStampReady()) return;
+    if(!battleDiff.compare(nameMemory)) {MessageBox("比較失敗")();return;}
+    MessageBox box(tacticState()); box();
+}
+void battleTacticControl(MenuEntry*) {
+    if(battleDiff.phase<2||battleDiff.hits.empty()) { MessageBox("先に比較1を実行してください。候補0件なら別帯域へ。")();return; }
+    std::string msg="作戦"+std::string(battleDiff.currentA()?"1":"2")+"のまま、作戦画面を閉じて少し時間を進めましたか？\n作戦を変更せずに比較します。";
+    if(!MessageBox(msg,DialogType::DialogYesNo)()||!repeatStampReady()) return;
+    if(!battleDiff.control(nameMemory)) {MessageBox("対照比較失敗")();return;}
+    MessageBox box(tacticState()); box();
+}
+void battleTacticStatus(MenuEntry*) {
+    if(battleDiff.phase<2) {MessageBox("比較データなし")();return;}
+    MessageBox box(tacticState()); box();
+}
+static bool tacticExportFile(const std::string &path,const std::string &header) {
+    // Unique filename only; never truncate a pre-existing file.
+    if(File::Exists(path)!=0) return false;
+    File f;
+    if(File::Open(f,path,File::RWC|File::SYNC)!=0) return false;
+    std::string chunk=header;
+    uint64_t size=0;
+    bool ok=true;
+    for(const auto &c:battleDiff.hits) {
+        chunk+=hex8(c.addr)+" "+crewHex(c.a)+" "+crewHex(c.b)+"\n";
+        if(chunk.size()>=4096) {
+            if(f.Write(chunk.data(),U(chunk.size()))!=0) {ok=false;break;}
+            size+=chunk.size();chunk.clear();
+        }
+    }
+    if(ok&&!chunk.empty()) {
+        if(f.Write(chunk.data(),U(chunk.size()))!=0) ok=false;
+        else size+=chunk.size();
+    }
+    if(ok) ok=f.Flush()==0&&f.GetSize()==size;
+    if(f.Close()!=0) ok=false;
+    return ok;
+}
+void battleTacticExport(MenuEntry*) {
+    if(battleDiff.phase<2) {MessageBox("先に比較を実行してください。")();return;}
+    std::string header="Slime MoriMori 3 JP - tactics diagnostic v0.2.4\n";
+    header+="TITLE=000400000005C300\nRANGE="+hex8(battleDiff.start)+"-"+hex8(battleDiff.end)+" (end exclusive)\n";
+    header+="SWITCH_COMPARISONS="+std::to_string(battleDiff.phase-1)+"\nCONTROL_COMPARISONS="+std::to_string(battleDiff.controls)+"\n";
+    header+="UNREAD_LAST="+std::to_string(battleDiff.unread)+"\nCANDIDATES="+std::to_string(battleDiff.hits.size())+"\n";
+    header+="ALLY_IDS="; for(unsigned i=0;i<3;++i) header+=crewHex(battleStamp.crew.id[i])+" ";
+    header+="\nADDRESS  TACTIC1  TACTIC2 (byte hex; unverified candidates)\n";
+    std::string filename,path;
+    for(unsigned i=0;i<100;++i) {
+        char n[32];std::snprintf(n,sizeof(n),"tactics_%02u.txt",i);
+        filename=n;path="/luma/plugins/000400000005C300/"+filename;
+        int exists=File::Exists(path);
+        if(exists==0) break;
+        if(exists!=1) {MessageBox("SDフォルダを確認できません。")();return;}
+        path.clear();
+    }
+    if(path.empty()) {MessageBox("出力先が満杯です。古いTXTを移動してください。")();return;}
+    if(!MessageBox("候補"+std::to_string(battleDiff.hits.size())+"件をSDへ書き出しますか？\nゲーム内データへの書き込みなし。",DialogType::DialogYesNo)()) return;
+    if(tacticExportFile(path,header)) {
+        MessageBox box("TXT保存成功\n"+filename+"\n/luma/plugins/000400000005C300/"); box();
+    } else MessageBox("TXT保存失敗。途中のファイルが残る場合があります。")();
+}
+
 void battleTacticReset(MenuEntry*) { battleDiff.reset(); MessageBox("戦闘比較をリセットしました。")(); }
 
 static std::string hex16(uint16_t v) {
@@ -1693,7 +1788,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,2,3,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,2,4,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -1741,7 +1836,11 @@ int main(void) {
     *bt += new MenuEntry("2：作戦2へ変更後に比較1",nullptr,battleTacticB);
     *bt += new MenuEntry("3：作戦1に戻して比較2",nullptr,battleTacticA);
     *bt += new MenuEntry("4：作戦2へ再変更して比較3",nullptr,battleTacticB2);
+    *bt += new MenuEntry("追加：作戦を切り替えて比較",nullptr,battleTacticMore);
+    *bt += new MenuEntry("対照：作戦を変えず比較",nullptr,battleTacticControl);
+    *bt += new MenuEntry("比較の状態を確認",nullptr,battleTacticStatus);
     *bt += new MenuEntry("変化候補の一覧",nullptr,battleTacticList);
+    *bt += new MenuEntry("候補をTXTに保存",nullptr,battleTacticExport);
     *bt += new MenuEntry("比較をリセット",nullptr,battleTacticReset);
     *ability += bt;
     *crew += ability;
