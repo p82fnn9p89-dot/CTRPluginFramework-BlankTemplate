@@ -275,6 +275,59 @@ struct CrewJournal {
     }
 };
 
+// Enemy-side record, observed 0x4C bytes after the player's record.
+// Read-only candidate discovery; no enemy memory writes.
+constexpr U ENEMY_BASE=0x0817F2A4;
+constexpr U ENEMY_MAX=0x08215EE8, ENEMY_CUR=0x08215F78, ENEMY_MIR=0x08215F7C;
+struct Enemy { U id[4]; U max,cur; };
+static bool enemySame(const Enemy &a,const Enemy &b) {
+    for(unsigned i=0;i<4;++i) if(a.id[i]!=b.id[i]) return false;
+    return a.max==b.max&&a.cur==b.cur;
+}
+static unsigned enemyRead(Memory &m,Enemy &e) {
+    Snapshot s{};
+    if(!battle(m,s)) return 1;
+    // Cross-check the observed player and enemy battle records against
+    // independently located HP mirrors. Either of the two HP words may
+    // denote max HP; its exact order need not be assumed.
+    if(!eq(m,0x0817F258,0x64)||
+       (!eq(m,0x0817F28C,s.max)&&!eq(m,0x0817F290,s.max))) return 2;
+    for(unsigned i=0;i<3;++i) {
+        U id;
+        if(!m.read(CREW_BASE+4*i,id)||id>0xFF||
+           !eq(m,0x0817F25C+4*i,id)) return 2;
+    }
+    if(!m.read(ENEMY_MAX,e.max)||!m.read(ENEMY_CUR,e.cur)||
+       !eq(m,ENEMY_MIR,e.cur)||!e.max||e.max>INT_MAX||!e.cur||e.cur>e.max||
+       (!eq(m,0x0817F2D8,e.max)&&!eq(m,0x0817F2DC,e.max))) return 3;
+    U a,b;
+    if(!m.read(0x0817F2E0,a)||!m.read(0x0817F2E4,b)||
+       !plausibleFloat(a)||!plausibleFloat(b)) return 4;
+    bool usable=false;
+    for(unsigned i=0;i<4;++i) {
+        if(!m.read(ENEMY_BASE+4*i,e.id[i])||e.id[i]>0xFF) return 5;
+        if(crewInput(e.id[i])) usable=true;
+    }
+    return usable?0:5;
+}
+struct EnemyLog {
+    Enemy latest{};
+    bool captured=false;
+    bool seen[256]{};
+    unsigned capture(Memory &m) {
+        Enemy a{},b{};
+        unsigned r=enemyRead(m,a);
+        if(r) return r;
+        r=enemyRead(m,b);
+        if(r) return r;
+        if(!enemySame(a,b)) return 6;
+        latest=b; captured=true;
+        for(unsigned i=0;i<4;++i)
+            if(crewInput(b.id[i])) seen[b.id[i]]=true;
+        return 0;
+    }
+};
+
 struct Settings { U hp=3000, atk=500, spd=300; bool hpOn=false, statsOn=true; };
 // One application per battle, not a constant freeze. Invalid snapshots suppress writes.
 struct Engine {
@@ -558,23 +611,28 @@ void crewResult(unsigned result) {
     else if(result==1) MessageBox("データ不一致・重複などのため中止。\n書き込みはしていません。")();
     else MessageBox("書き込み結果を確認できません。\n仲間変更を停止しました。\nセーブせず再起動してください。")();
 }
+static bool crewApplyId(const ship::Crew &now,unsigned n,U id) {
+    if(n>=3||!ship::crewInput(id)) { MessageBox("01～FEを入力してください。")(); return false; }
+    if(crewJournal.slot[n].active&&crewJournal.slot[n].applied!=now.id[n]) {
+        MessageBox("前回の変更後に値が変わっています。\nセーブせず再起動してください。")(); return false;
+    }
+    if(id==now.id[n]) { MessageBox("変更なし")(); return false; }
+    if(ship::crewDuplicate(now,n,id)) { MessageBox("同じIDの仲間は重複指定できません。")(); return false; }
+    if(!ship::crewKnown(id)&&!MessageBox("味方としては未確認のIDです。\nフリーズやセーブ破損の恐れがあります。\n試しますか？",DialogType::DialogYesNo)()) return false;
+    std::string msg=std::to_string(n+1)+"人目を変更します。\n"+crewLabel(now.id[n])+"\n → "+crewLabel(id)+"\nセーブしないでください。";
+    if(!MessageBox(msg,DialogType::DialogYesNo)()) return false;
+    unsigned result=crewJournal.change(memory,now,n,id);
+    crewResult(result);
+    return result==0;
+}
 void crewEdit(unsigned n) {
     ship::Crew now{};
     if(!crewReady(now)) return;
-    if(crewJournal.slot[n].active&&crewJournal.slot[n].applied!=now.id[n]) {
-        MessageBox("前回の変更後に値が変わっています。\nセーブせず再起動してください。")(); return;
-    }
     Keyboard kb("仲間ID（16進数 01～FE）\n敵専用テスト済み：55\n現在："+crewLabel(now.id[n]));
     kb.IsHexadecimal(true);
     U id=now.id[n];
     if(kb.Open(id,now.id[n])!=0) return;
-    if(!ship::crewInput(id)) { MessageBox("01～FEを入力してください。")(); return; }
-    if(id==now.id[n]) { MessageBox("変更なし")(); return; }
-    if(ship::crewDuplicate(now,n,id)) { MessageBox("同じIDの仲間は重複指定できません。")(); return; }
-    if(!ship::crewKnown(id)&&!MessageBox("未確認のIDです。\nフリーズやセーブ破損の恐れがあります。\n試しますか？",DialogType::DialogYesNo)()) return;
-    std::string msg=std::to_string(n+1)+"人目を変更します。\n"+crewLabel(now.id[n])+"\n → "+crewLabel(id)+"\nセーブしないでください。";
-    if(!MessageBox(msg,DialogType::DialogYesNo)()) return;
-    crewResult(crewJournal.change(memory,now,n,id));
+    crewApplyId(now,n,id);
 }
 void crew1(MenuEntry*) { crewEdit(0); }
 void crew2(MenuEntry*) { crewEdit(1); }
@@ -594,6 +652,65 @@ void crewIds(MenuEntry*) {
     MessageBox("ID一覧（16進数）\n0A ゴースト / 0D ガメゴン\n33 ミイホン / 35 ドラお\n36 スライバ\n55 敵専用（名前なし）\nその他のIDは未確認です。")();
 }
 
+ship::EnemyLog enemyLog;
+static std::string enemyLabel(U id) {
+    std::string label=crewLabel(id);
+    if(id==0||id==0xFF) label+="（コピー不可）";
+    return label;
+}
+static void enemyShow() {
+    if(!enemyLog.captured) { MessageBox("まだ敵側IDを取得していません。")(); return; }
+    const ship::Enemy &e=enemyLog.latest;
+    std::string msg="敵側ID候補（直近） HP:"+std::to_string(e.max);
+    const char *roles[]={"リーダー候補","仲間1候補","仲間2候補","仲間3候補"};
+    for(unsigned i=0;i<4;++i) msg+="\n"+std::string(roles[i])+": "+enemyLabel(e.id[i]);
+    MessageBox box(msg); box();
+}
+void enemyCapture(MenuEntry*) {
+    if(engine.armed) { MessageBox("自動反映を停止してから取得してください。")(); return; }
+    unsigned result=enemyLog.capture(memory);
+    if(result==0) { enemyShow(); return; }
+    const char *why[]={"OK","戦闘データ不一致","味方データ不一致","敵HP不一致","敵の性能値不一致","敵ID不一致","取得中に変化"};
+    std::string msg="敵ID取得失敗："+std::string(why[result])+"\n過去の取得結果は維持します。\n書き込みはしていません。";
+    MessageBox box(msg); box();
+}
+void enemyLast(MenuEntry*) { enemyShow(); }
+static void copySelected(U id) {
+    if(!ship::crewInput(id)) { MessageBox("コピーできないIDです。")(); return; }
+    ship::Crew now{};
+    if(!crewReady(now)) return;
+    std::vector<std::string> options;
+    for(unsigned i=0;i<3;++i) options.push_back(std::to_string(i+1)+": "+crewLabel(now.id[i]));
+    Keyboard kb("コピー先の味方枠",options);
+    int n=kb.Open();
+    if(n<0||n>=3) return;
+    crewApplyId(now,unsigned(n),id);
+}
+void enemyCopy(MenuEntry*) {
+    if(!enemyLog.captured) { MessageBox("先に船バトルで敵側IDを取得してください。")(); return; }
+    std::vector<std::string> choices;
+    const char *roles[]={"リーダー候補","仲間1候補","仲間2候補","仲間3候補"};
+    for(unsigned i=0;i<4;++i) choices.push_back(std::string(roles[i])+": "+enemyLabel(enemyLog.latest.id[i]));
+    Keyboard kb("コピーする敵ID候補",choices);
+    int n=kb.Open();
+    if(n<0||n>=4) return;
+    copySelected(enemyLog.latest.id[n]);
+}
+void crewCatalog(MenuEntry*) {
+    std::vector<U> ids;
+    std::vector<std::string> choices;
+    for(U id=1;id<=0xFE;++id) {
+        if(!ship::crewKnown(id)&&!enemyLog.seen[id]) continue;
+        ids.push_back(id);
+        choices.push_back(crewLabel(id)+(enemyLog.seen[id]?" [敵側取得]":""));
+    }
+    Keyboard kb("ID一覧（取得分は再起動で消去）",choices);
+    int n=kb.Open();
+    if(n<0||unsigned(n)>=ids.size()) return;
+    if(!MessageBox("選択したID："+crewLabel(ids[n])+"\n港の仲間枠へコピーしますか？",DialogType::DialogYesNo)()) return;
+    copySelected(ids[n]);
+}
+
 void run(MenuEntry *e) {
     if(!engine.armed) { e->Disable(); return; }
     engine.tick(memory);
@@ -605,7 +722,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,1,7,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,1,8,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
     *m += new MenuEntry("こうげきを設定",nullptr,atk);
@@ -626,6 +743,10 @@ int main(void) {
     *crew += new MenuEntry("3人目のIDを変更",nullptr,crew3);
     *crew += new MenuEntry("仲間変更を戻す",nullptr,crewRestore);
     *crew += new MenuEntry("確認済みID一覧",nullptr,crewIds);
+    *crew += new MenuEntry("敵側IDを取得（戦闘中）",nullptr,enemyCapture);
+    *crew += new MenuEntry("最後に取得した敵ID",nullptr,enemyLast);
+    *crew += new MenuEntry("取得した敵IDを仲間にコピー",nullptr,enemyCopy);
+    *crew += new MenuEntry("ID一覧から仲間を選ぶ",nullptr,crewCatalog);
     *m += crew;
     runner=new MenuEntry("自動処理（操作不要）",run);
     *m += runner;
