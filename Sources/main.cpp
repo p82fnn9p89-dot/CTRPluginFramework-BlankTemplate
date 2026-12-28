@@ -785,6 +785,187 @@ static void tableCollect(NameReader &r,TableReport &d,bool runtime) {
     }
 }
 
+// v0.2.7: intersect the six observed commands, not transient UI flags.
+// ID assignments from the screen: 0A Ghost, 0D Gamagon, 36 Slaiva.
+// Numeric values are relative to the "なし" slot, NOT confirmed game indices.
+static const U pairIds[3]={0x0A,0x0D,0x36};
+static const U pairNames[3]={0x00488968,0x00488AE8,0x004889AE};
+static const U pairIndex[3][2]={{5,14},{12,7},{9,8}};
+static const U pairSlots[3][2]={{0x004C315C,0x004C3180},{0x004C3178,0x004C3164},{0x004C316C,0x004C3168}};
+static const U pairTexts[3][2]={{0x0048F4BA,0x0048DC30},{0x0048E10E,0x0048FB5A},{0x0048E0DC,0x0048DFC2}};
+enum PairKind { PAIR_INDEX,PAIR_OFFSET,PAIR_SLOT,PAIR_TEXT };
+struct PairEncoding { unsigned kind,width,gap; int bias; };
+struct PairHit {
+    U addr[3],anchor[3],values[3][2];
+    PairEncoding enc; unsigned stride,score;
+    int anchorDelta;
+};
+struct PairResults {
+    std::vector<PairHit> hits;
+    unsigned read=0,unread=0,indexed=0,keyed=0,dropped=0,anchorDropped=0;
+    bool guards=false;
+};
+struct PairBuffer {
+    U start=0,end=0;
+    std::vector<uint8_t> bytes,valid;
+    void capture(NameReader &r,const TextRange &rg,PairResults &out) {
+        start=rg.start;end=rg.end;
+        bytes.assign(end-start,0);valid.assign((end-start)/4096,0);
+        for(U p=0;p<end-start;p+=4096) {
+            if(r.read(start+p,bytes.data()+p,4096)){valid[p/4096]=1;++out.read;}
+            else ++out.unread;
+        }
+    }
+    bool get(U addr,unsigned w,U &v) const {
+        if(addr<start||uint64_t(addr)+w>end||(w!=1&&w!=2&&w!=4)||(addr%w))return false;
+        U p=addr-start;
+        if(!valid[p/4096]||!valid[(p+w-1)/4096])return false;
+        v=bytes[p];
+        if(w>=2)v|=U(bytes[p+1])<<8;
+        if(w==4)v|=(U(bytes[p+2])<<16)|(U(bytes[p+3])<<24);
+        return true;
+    }
+};
+static bool pairExpected(const PairEncoding &e,unsigned k,U &a,U &b) {
+    if(e.kind==PAIR_SLOT){a=pairSlots[k][0];b=pairSlots[k][1];return true;}
+    if(e.kind==PAIR_TEXT){a=pairTexts[k][0];b=pairTexts[k][1];return true;}
+    int scale=e.kind==PAIR_OFFSET?4:1;
+    int x=int(pairIndex[k][0])*scale+e.bias,y=int(pairIndex[k][1])*scale+e.bias;
+    // Wide values up to 16 bits are permitted so a global message index can
+    // also be found. Upper bytes of 32-bit values must be zero.
+    int max=e.width==1?255:65535;
+    if(x<0||y<0||x>max||y>max)return false;
+    a=U(x);b=U(y);return true;
+}
+static bool pairAt(const PairBuffer &b,U p,const PairEncoding &e,unsigned k,U &x,U &y) {
+    U a,c;
+    return pairExpected(e,k,a,c)&&b.get(p,e.width,x)&&b.get(p+e.gap,e.width,y)&&
+        ((x==a&&y==c)||(x==c&&y==a));
+}
+static bool pairDecode(U x,U y,unsigned w,unsigned gap,unsigned kind,PairEncoding &out) {
+    out={kind,w,gap,0};
+    if(kind==PAIR_SLOT||kind==PAIR_TEXT) {
+        if(w!=4)return false;
+    } else {
+        U lo=std::min(x,y),hi=std::max(x,y);
+        unsigned scale=kind==PAIR_OFFSET?4:1;
+        if(hi>65535||hi-lo!=9*scale||lo%scale)return false;
+        out.bias=int(lo)-5*int(scale);
+    }
+    U a,b;
+    return pairExpected(out,0,a,b)&&((x==a&&y==b)||(x==b&&y==a));
+}
+static unsigned pairScore(const PairBuffer &b,PairHit &h) {
+    unsigned score=(h.enc.kind>=PAIR_SLOT?30:0)+(h.enc.bias==0?8:0);
+    if(h.anchor[0])score+=25;
+    // Identical relative position of explicit IDs or name pointers across all
+    // three records is additional evidence, not proof.
+    for(int delta=-32;delta<=32;++delta) {
+        unsigned idMatches=0,nameMatches=0;
+        for(unsigned k=0;k<3;++k) {
+            U v;U p=U(int64_t(h.addr[k])+delta);
+            if(b.get(p,4,v)&&v==pairIds[k])++idMatches;
+            if(b.get(p,4,v)&&v==pairNames[k])++nameMatches;
+        }
+        if(idMatches==3)score+=20;
+        if(nameMatches==3)score+=20;
+    }
+    return score;
+}
+static void pairSaveHit(const PairBuffer &b,PairResults &d,PairHit h) {
+    h.score=pairScore(b,h);
+    if(h.stride)++d.indexed;else ++d.keyed;
+    // Preserve best 256 by confidence; no assertion that a candidate is valid.
+    if(d.hits.size()<256){d.hits.push_back(h);return;}
+    ++d.dropped;
+    auto it=std::min_element(d.hits.begin(),d.hits.end(),[](const PairHit&a,const PairHit&b){return a.score<b.score;});
+    if(h.score>it->score)*it=h;
+}
+static void pairCheckStride(const PairBuffer &b,PairResults &d,U p,const PairEncoding &e,U x,U y) {
+    for(unsigned stride=e.gap+e.width;stride<=128;stride+=e.width) {
+        U g=p+3*stride,s=p+44*stride;
+        U gx,gy,sx,sy;
+        if(!pairAt(b,g,e,1,gx,gy)||!pairAt(b,s,e,2,sx,sy))continue;
+        PairHit h{};h.addr[0]=p;h.addr[1]=g;h.addr[2]=s;
+        h.values[0][0]=x;h.values[0][1]=y;h.values[1][0]=gx;h.values[1][1]=gy;h.values[2][0]=sx;h.values[2][1]=sy;
+        h.enc=e;h.stride=stride;pairSaveHit(b,d,h);
+    }
+}
+static void pairIndexed(const PairBuffer &b,PairResults &d) {
+    // Use the three known ID distances; scan aligned 8/16/32 bit fields,
+    // first pair separation 1..16 bytes, stride 2..128 bytes.
+    for(unsigned w=1;w<=4;w*=2)for(U p=b.start;p+w<=b.end;p+=w) {
+        U x;
+        if(!b.get(p,w,x))continue;
+        bool num=x<=65535;
+        bool ptr=w==4&&(x==pairSlots[0][0]||x==pairSlots[0][1]||x==pairTexts[0][0]||x==pairTexts[0][1]);
+        if(!num&&!ptr)continue;
+        for(unsigned gap=w;gap<=16;gap+=w) {
+            U y;if(!b.get(p+gap,w,y))continue;
+            if(num) {
+                U dif=x>y?x-y:y-x;
+                unsigned kind=dif==9?PAIR_INDEX:(dif==36?PAIR_OFFSET:99);
+                PairEncoding e;
+                if(kind!=99&&pairDecode(x,y,w,gap,kind,e))pairCheckStride(b,d,p,e,x,y);
+            }
+            if(ptr)for(unsigned kind=PAIR_SLOT;kind<=PAIR_TEXT;++kind) {
+                PairEncoding e;
+                if(pairDecode(x,y,w,gap,kind,e))pairCheckStride(b,d,p,e,x,y);
+            }
+        }
+    }
+}
+static void pairKeyed(const PairBuffer &b,PairResults &d) {
+    // Name pointers can anchor records whose physical order is not ID order.
+    std::vector<U> anchor[3];
+    for(U p=b.start;p+4<=b.end;p+=4) {
+        U v;if(!b.get(p,4,v))continue;
+        for(unsigned k=0;k<3;++k)if(v==pairNames[k]) {
+            if(anchor[k].size()<96)anchor[k].push_back(p);else ++d.anchorDropped;
+        }
+    }
+    if(anchor[0].empty()||anchor[1].empty()||anchor[2].empty())return;
+    for(U a:anchor[0])for(int delta=-64;delta<=64;++delta) {
+        U p=U(int64_t(a)+delta);
+        for(unsigned w=1;w<=4;w*=2) {
+            U x;if(!b.get(p,w,x))continue;
+            for(unsigned gap=w;gap<=16;gap+=w) {
+                U y;if(!b.get(p+gap,w,y))continue;
+                for(unsigned kind=0;kind<4;++kind) {
+                    PairEncoding e;if(!pairDecode(x,y,w,gap,kind,e))continue;
+                    // Pair each independently ordered character by exact name
+                    // pointer and the same field offset from that pointer.
+                    for(U ga:anchor[1]) {
+                        U g=U(int64_t(ga)+delta),gx,gy;
+                        if(!pairAt(b,g,e,1,gx,gy))continue;
+                        for(U sa:anchor[2]) {
+                            U s=U(int64_t(sa)+delta),sx,sy;
+                            if(!pairAt(b,s,e,2,sx,sy)||p==g||p==s||g==s)continue;
+                            PairHit h{};h.addr[0]=p;h.addr[1]=g;h.addr[2]=s;
+                            h.anchor[0]=a;h.anchor[1]=ga;h.anchor[2]=sa;h.anchorDelta=delta;
+                            h.values[0][0]=x;h.values[0][1]=y;h.values[1][0]=gx;h.values[1][1]=gy;h.values[2][0]=sx;h.values[2][1]=sy;
+                            h.enc=e;pairSaveHit(b,d,h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+static void pairCollect(NameReader &r,PairResults &d,bool runtime) {
+    d=PairResults{};
+    d.guards=tableAnchors(r);
+    if(!d.guards)return;
+    for(unsigned k=0;k<3;++k)for(unsigned j=0;j<2;++j) {
+        U v;if(!nativeWord(r,pairSlots[k][j],v)||v!=pairTexts[k][j]){d.guards=false;return;}
+    }
+    for(unsigned i=0;i<(runtime?3u:1u);++i) {
+        PairBuffer b;b.capture(r,tacticTextRanges[i],d);
+        pairIndexed(b,d);pairKeyed(b,d);
+    }
+    std::stable_sort(d.hits.begin(),d.hits.end(),[](const PairHit &a,const PairHit &b){return a.score>b.score;});
+}
+
 struct NameHit { U address; uint16_t next; bool hasNext; };
 struct NameResults {
     std::vector<NameHit> hits[NAME_KEYS];
@@ -2118,6 +2299,66 @@ void tacticTableExport(MenuEntry*) {
     } else MessageBox("TXT保存に失敗しました。途中のファイルが残る場合があります。")();
 }
 
+// v0.2.7 single-action capture and TXT export.
+static std::string pairKindName(unsigned k) {
+    switch(k){case ship::PAIR_INDEX:return "INDEX";case ship::PAIR_OFFSET:return "BYTE_OFFSET";
+    case ship::PAIR_SLOT:return "SLOT_POINTER";default:return "TEXT_POINTER";}
+}
+static std::string pairReportText(const ship::PairResults &d,bool runtime) {
+    std::string out="Slime MoriMori 3 JP v0.2.7 - tactic pair intersection\nTITLE=000400000005C300\nMODE=";
+    out+=(runtime?"STATIC_AND_RAM":"STATIC_ONLY");
+    out+="\nANCHORS_OK=1\nOBSERVED_PAIRS (relative to assumed none slot; NOT confirmed IDs)\n0A 05 0E\n0D 0C 07\n36 09 08\n";
+    out+="PAGES_READ="+std::to_string(d.read)+" SKIPPED="+std::to_string(d.unread)+
+        "\nINDEXED="+std::to_string(d.indexed)+" NAME_KEYED="+std::to_string(d.keyed)+
+        " SAVED="+std::to_string(d.hits.size())+" DROPPED="+std::to_string(d.dropped)+
+        " ANCHORS_DROPPED="+std::to_string(d.anchorDropped)+"\n";
+    out+="INDEXED: same offsets, id gaps 3 and 44, stride <=128 bytes. NAME_KEYED: same relative offset from known name pointers.\n";
+    out+="WIDTH=bytes GAP=bytes BIAS=signed (index or offset). Both tactic orders allowed. SCORE is heuristic.\n";
+    for(const auto &h:d.hits) {
+        out+="\n"+std::string(h.stride?"INDEXED":"NAME_KEYED")+" SCORE="+std::to_string(h.score)+
+            " KIND="+pairKindName(h.enc.kind)+" WIDTH="+std::to_string(h.enc.width)+
+            " GAP="+std::to_string(h.enc.gap)+" BIAS="+std::to_string(h.enc.bias);
+        if(h.stride)out+=" STRIDE="+std::to_string(h.stride)+" BASE_AT_ID0="+hex8(h.addr[0]-10*h.stride);
+        else out+=" NAME_DELTA="+std::to_string(h.anchorDelta);
+        out+="\n";
+        for(unsigned k=0;k<3;++k) {
+            out+="  ID="+crewHex(ship::pairIds[k])+" PAIR="+hex8(h.addr[k])+
+                ","+hex8(h.addr[k]+h.enc.gap)+" VAL="+hex8(h.values[k][0])+","+hex8(h.values[k][1]);
+            if(h.anchor[k])out+=" NAME_PTR="+hex8(h.anchor[k]);
+            // Aligned context words for manual analysis, re-read while paused.
+            U start=h.addr[k]&~U(3);
+            out+=" CONTEXT="+hex8(start-16)+" "+textContext(start,12,16)+"\n";
+        }
+    }
+    return out;
+}
+void tacticPairExport(MenuEntry*) {
+    if(!nameDiagnosticReady(false))return;
+    Keyboard kb("3キャラ作戦ペア検索",std::vector<std::string>{
+        "固定データのみ（先にこちら）","固定＋戦闘RAM（船バトル中・時間長め）"});
+    int mode=kb.Open();if(mode<0||mode>1)return;
+    if(!MessageBox("ゴースト・ガメゴン・スライバの作戦ペアを照合します。\n数十秒以上かかる場合があります。\nゲームデータは変更しません。",DialogType::DialogYesNo)())return;
+    if(!nameDiagnosticReady(false))return;
+    std::string filename,path;
+    for(unsigned i=0;i<100;++i) {
+        char n[32];std::snprintf(n,sizeof(n),"tactic_pairs_%02u.txt",i);
+        filename=n;path="/luma/plugins/000400000005C300/"+filename;
+        int exists=File::Exists(path);
+        if(exists==0)break;
+        if(exists!=1){MessageBox("SDフォルダを確認できません。")();return;}
+        path.clear();
+    }
+    if(path.empty()){MessageBox("出力先が満杯です。")();return;}
+    ship::PairResults report;
+    ship::pairCollect(tacticTextMemory,report,mode==1);
+    if(!report.guards){MessageBox("6作戦の固定参照が一致しません。診断中止。")();return;}
+    if(tableSave(path,pairReportText(report,mode==1))) {
+        MessageBox msg("TXT保存成功\n"+filename+"\nID順 "+std::to_string(report.indexed)+
+            " / 名前基準 "+std::to_string(report.keyed)+"\n未読ページ "+std::to_string(report.unread)+
+            "\n候補・未確定");msg();
+    } else MessageBox("TXT保存失敗。途中のファイルが残る場合があります。")();
+}
+
 static std::string hex16(uint16_t v) {
     char buf[8]; std::snprintf(buf,sizeof(buf),"%04X",unsigned(v)); return std::string(buf);
 }
@@ -2232,7 +2473,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,2,6,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,2,7,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -2294,6 +2535,7 @@ int main(void) {
     *tt += new MenuEntry("作戦名・参照先をTXT保存",nullptr,tacticTextExport);
     *ability += tt;
     *ability += new MenuEntry("作戦テーブル診断・TXT保存（読取のみ）",nullptr,tacticTableExport);
+    *ability += new MenuEntry("3キャラ作戦ペア検索・TXT保存（読取のみ）",nullptr,tacticPairExport);
     *crew += ability;
     MenuFolder *names=new MenuFolder("名前データ診断（読取のみ）");
     *names += new MenuEntry("3人の表示名を診断",nullptr,diagnoseNames);
