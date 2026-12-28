@@ -465,6 +465,81 @@ static std::vector<AbilityRecord> abilityCandidates(NameReader &r,U id,U expecte
     return result;
 }
 
+
+// Battle tactics A-B-A-B differential. Reads only checked pages and compares bytes,
+// including unaligned flags. No assumptions about index or bit-field encoding.
+struct TacticRange { U start,end; const char *label; };
+static const TacticRange tacticRanges[]={
+    {0x08170000,0x08230000,"帯域1：0817～0822（768KB）"},
+    {0x08170000,0x081B0000,"帯域1a：0817～081A"},
+    {0x081B0000,0x081F0000,"帯域1b：081B～081E"},
+    {0x081F0000,0x08230000,"帯域1c：081F～0822"},
+    {0x08100000,0x08170000,"帯域2：0810～0816"},
+    {0x08400000,0x08480000,"帯域3a：0840～0847"},
+    {0x08480000,0x08500000,"帯域3b：0848～084F"},
+    {0x08500000,0x08580000,"帯域3c：0850～0857"},
+    {0x08580000,0x08600000,"帯域3d：0858～085F"}
+};
+static constexpr unsigned TACTIC_RANGES=sizeof(tacticRanges)/sizeof(tacticRanges[0]);
+static bool tacticReadAllowed(U a,U size) {
+    if(!size) return false;
+    uint64_t end=uint64_t(a)+size;
+    for(const auto &r:tacticRanges) if(a>=r.start&&end<=r.end) return true;
+    return false;
+}
+struct TacticCandidate { U addr; uint8_t a,b; };
+constexpr unsigned TACTIC_CAP=32768;
+struct TacticDiff {
+    unsigned phase=0, unread=0, overflow=0;
+    U start=0,end=0;
+    std::vector<uint8_t> baseline,valid;
+    std::vector<TacticCandidate> hits;
+    void reset() {
+        phase=unread=overflow=0; start=end=0;
+        std::vector<uint8_t>().swap(baseline); std::vector<uint8_t>().swap(valid);
+        std::vector<TacticCandidate>().swap(hits);
+    }
+    bool capture(NameReader &r,unsigned range) {
+        reset(); if(range>=TACTIC_RANGES) return false;
+        start=tacticRanges[range].start; end=tacticRanges[range].end;
+        baseline.resize(end-start); valid.resize((end-start)/4096);
+        unsigned good=0;
+        for(U off=0;off<end-start;off+=4096) {
+            bool ok=r.read(start+off,baseline.data()+off,4096);
+            valid[off/4096]=ok; if(ok) ++good; else ++unread;
+        }
+        if(!good) {reset();return false;}
+        phase=1; return true;
+    }
+    bool compare(NameReader &r) {
+        if(!phase||phase>=4) return false;
+        unread=0;
+        uint8_t page[4096];
+        if(phase==1) {
+            hits.reserve(TACTIC_CAP); overflow=0;
+            for(U off=0;off<end-start;off+=4096) {
+                if(!valid[off/4096]||!r.read(start+off,page,4096)) {++unread;continue;}
+                for(unsigned i=0;i<4096;++i) if(baseline[off+i]!=page[i]) {
+                    if(hits.size()<TACTIC_CAP) hits.push_back({start+off+i,baseline[off+i],page[i]});
+                    else ++overflow;
+                }
+            }
+            std::vector<uint8_t>().swap(baseline); std::vector<uint8_t>().swap(valid);
+            if(overflow) { hits.clear(); phase=0; return false; }
+        } else {
+            // Sorted addresses; read each page once. Keep only exact reversible transitions.
+            U prev=0; bool good=false; size_t kept=0;
+            for(const auto &c:hits) {
+                U p=c.addr&~U(0xFFF);
+                if(p!=prev) {prev=p;good=r.read(p,page,4096);if(!good)++unread;}
+                if(good&&page[c.addr-p]==(phase==2?c.a:c.b)) hits[kept++]=c;
+            }
+            hits.resize(kept);
+        }
+        ++phase; return true;
+    }
+};
+
 struct NameHit { U address; uint16_t next; bool hasNext; };
 struct NameResults {
     std::vector<NameHit> hits[NAME_KEYS];
@@ -1107,7 +1182,7 @@ public:
         uint64_t end=uint64_t(a)+size;
         if(!((a>=ship::NAME_STATIC_MIN&&end<=ship::NAME_STATIC_END)||
              (a>=ship::NAME_RAM_MIN&&end<=ship::NAME_RAM_END)||
-             (a>=ship::NATIVE_BASE&&end<=ship::nativeAddress(ship::NATIVE_LAST)+4))) return false;
+             (a>=ship::NATIVE_BASE&&end<=ship::nativeAddress(ship::NATIVE_LAST)+4)||ship::tacticReadAllowed(a,size))) return false;
         MemInfo info; PageInfo page;
         if(R_FAILED(svcQueryMemory(&info,&page,a))) return false;
         if(!(static_cast<U>(info.perm)&1)||a<info.base_addr||
@@ -1416,6 +1491,94 @@ void tacticList(MenuEntry*) {
     Keyboard kb("変化した4バイト値",tacticChanges); kb.Open();
 }
 
+
+// A stable battle fingerprint: do not compare two different crew compositions,
+// ship records or battles deliberately. Current HP is not part of the stamp.
+struct TacticStamp { ship::Crew crew; U ptr,max,enemyMax,enemy[4]; };
+static ship::TacticDiff battleDiff;
+static TacticStamp battleStamp{};
+static bool battleTacticStamp(TacticStamp &out) {
+    if(!nameDiagnosticReady(false)) return false;
+    ship::Snapshot snap{};
+    if(!ship::battle(memory,snap)||!memory.read(ship::PTR,out.ptr)||
+       out.ptr<0x08400000||out.ptr>=0x08600000||(out.ptr&3)||
+       !memory.read(ship::ENEMY_MAX,out.enemyMax)||!out.enemyMax||out.enemyMax>INT_MAX) {
+        MessageBox("船バトルデータを確認できません。船バトル中に実行してください。")(); return false;
+    }
+    out.max=snap.max;
+    for(unsigned i=0;i<3;++i) {
+        if(!memory.read(ship::CREW_BASE+i*4,out.crew.id[i])||out.crew.id[i]>0xFF||
+           !ship::eq(memory,0x0817F25C+i*4,out.crew.id[i])) {
+            MessageBox("味方編成データが一致しません。")();return false;
+        }
+    }
+    for(unsigned i=0;i<4;++i) if(!memory.read(ship::ENEMY_BASE+i*4,out.enemy[i])||out.enemy[i]>0xFF) {
+        MessageBox("敵編成データを確認できません。")();return false;
+    }
+    return true;
+}
+static bool tacticSameStamp(const TacticStamp &a,const TacticStamp &b) {
+    return a.ptr==b.ptr&&a.max==b.max&&a.enemyMax==b.enemyMax&&
+        ship::crewSame(a.crew,b.crew)&&!std::memcmp(a.enemy,b.enemy,sizeof(a.enemy));
+}
+void battleTacticStart(MenuEntry*) {
+    TacticStamp a{};
+    if(!battleTacticStamp(a)) return;
+    std::vector<std::string> options;
+    for(const auto &r:ship::tacticRanges) options.push_back(r.label);
+    Keyboard kb("記録するメモリ範囲",options);
+    int n=kb.Open();
+    if(n<0||unsigned(n)>=ship::TACTIC_RANGES) return;
+    if(!MessageBox("通常の仲間1人を作戦1に設定した状態で記録します。\n同じ船バトル内だけで比較してください。\n読み取りのみ。",DialogType::DialogYesNo)()) return;
+    if(!battleTacticStamp(a)) return;
+    battleStamp=a;
+    if(!battleDiff.capture(nameMemory,unsigned(n))) {
+        MessageBox("記録できません。読み取り可能な範囲がありません。")();return;
+    }
+    MessageBox("作戦1 記録完了\n未読ページ: "+std::to_string(battleDiff.unread)+"\n次は同じ仲間の作戦2に変更し、比較1を実行。")();
+}
+static void battleTacticStep(unsigned phase) {
+    if(battleDiff.phase!=phase) {MessageBox("前の手順を先に実行してください。")();return;}
+    TacticStamp b{};
+    if(!battleTacticStamp(b)) return;
+    if(!tacticSameStamp(battleStamp,b)) {
+        battleDiff.reset(); MessageBox("戦闘データが変わりました。最初から記録してください。")();return;
+    }
+    if(!battleDiff.compare(nameMemory)) {
+        if(battleDiff.overflow) MessageBox("変化が多すぎます。より狭い帯域で最初から試してください。")();
+        else MessageBox("比較失敗")();
+        return;
+    }
+    std::string msg="比較"+std::to_string(phase)+": "+std::to_string(battleDiff.hits.size())+"件";
+    msg+="\n未読ページ: "+std::to_string(battleDiff.unread)+"\n";
+    if(phase==1) msg+="同じ仲間を作戦1に戻して比較2。";
+    else if(phase==2) msg+="同じ仲間を作戦2へ変更して比較3。";
+    else msg+="再現した変化候補です。\n候補一覧を確認してください。";
+    MessageBox box(msg); box();
+}
+void battleTacticB(MenuEntry*) {battleTacticStep(1);}
+void battleTacticA(MenuEntry*) {battleTacticStep(2);}
+void battleTacticB2(MenuEntry*) {battleTacticStep(3);}
+void battleTacticList(MenuEntry*) {
+    if(!battleDiff.phase||battleDiff.hits.empty()) {MessageBox("候補なし。必要なら別の帯域を調査してください。")();return;}
+    unsigned count=battleDiff.hits.size(), pages=(count+15)/16;
+    // Up to 2048 pages; select via numeric input instead of constructing thousands of labels.
+    U page=1;
+    if(pages>1) {
+        Keyboard kb("候補 "+std::to_string(count)+"件\nページ番号 1～"+std::to_string(pages));
+        kb.IsHexadecimal(false);
+        if(kb.Open(page,1)!=0||page<1||page>pages) return;
+    }
+    std::vector<std::string> labels;
+    for(unsigned i=(page-1)*16;i<count&&i<page*16;++i) {
+        const auto &c=battleDiff.hits[i];
+        labels.push_back(hex8(c.addr)+" "+crewHex(c.a)+" → "+crewHex(c.b));
+    }
+    Keyboard kb("作戦1 → 2 の変化候補 / 未確定",labels);
+    kb.Open();
+}
+void battleTacticReset(MenuEntry*) { battleDiff.reset(); MessageBox("戦闘比較をリセットしました。")(); }
+
 static std::string hex16(uint16_t v) {
     char buf[8]; std::snprintf(buf,sizeof(buf),"%04X",unsigned(v)); return std::string(buf);
 }
@@ -1530,7 +1693,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,2,2,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,2,3,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -1573,6 +1736,14 @@ int main(void) {
     *ability += new MenuEntry("作戦変更前のデータを記録",nullptr,tacticCapture);
     *ability += new MenuEntry("作戦変更後のデータを比較",nullptr,tacticCompare);
     *ability += new MenuEntry("変化したアドレスを確認",nullptr,tacticList);
+    MenuFolder *bt=new MenuFolder("船バトル作戦の比較（読取のみ）");
+    *bt += new MenuEntry("1：作戦1を記録",nullptr,battleTacticStart);
+    *bt += new MenuEntry("2：作戦2へ変更後に比較1",nullptr,battleTacticB);
+    *bt += new MenuEntry("3：作戦1に戻して比較2",nullptr,battleTacticA);
+    *bt += new MenuEntry("4：作戦2へ再変更して比較3",nullptr,battleTacticB2);
+    *bt += new MenuEntry("変化候補の一覧",nullptr,battleTacticList);
+    *bt += new MenuEntry("比較をリセット",nullptr,battleTacticReset);
+    *ability += bt;
     *crew += ability;
     MenuFolder *names=new MenuFolder("名前データ診断（読取のみ）");
     *names += new MenuEntry("3人の表示名を診断",nullptr,diagnoseNames);
