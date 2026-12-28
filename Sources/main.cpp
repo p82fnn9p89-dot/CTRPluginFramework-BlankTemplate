@@ -302,6 +302,109 @@ static bool nameMatch(const uint8_t *p,const NameKey &key) {
     for(unsigned j=0;j<key.length;++j) if(name16(p+j*2)!=key.text[j]) return false;
     return true;
 }
+
+// Native name pointer table validated on the Japanese game, not a save editor.
+constexpr U NATIVE_BASE=0x004C1090, NATIVE_LAST=0x5B, NATIVE_DASH=0x004AF328;
+constexpr U NATIVE_POOL_MIN=0x00488000, NATIVE_POOL_END=0x004B0000;
+static const U nativeIds[]={0x48,0x4C,0x54,0x55,0x56};
+struct NativeText { uint16_t chars[9]{}; unsigned length=0; };
+static int nativeIndex(U id) {
+    for(unsigned i=0;i<5;++i) if(nativeIds[i]==id) return int(i);
+    return -1;
+}
+static U nativeAddress(U id) { return NATIVE_BASE+4*id; }
+static bool nativeChar(uint16_t c) {
+    return (c>=0x20&&c<=0x7E)||(c>=0x3000&&c<=0x30FF)||
+           (c>=0x3400&&c<=0x9FFF)||(c>=0xFF01&&c<=0xFF60);
+}
+static bool nativeParse(const std::string &s,bool hex,NativeText &out) {
+    out=NativeText{};
+    if(s.empty()||(hex&&s.size()%4)||s.size()>(hex?32:8)) return false;
+    unsigned step=hex?4:1;
+    for(unsigned i=0;i<s.size();i+=step) {
+        unsigned v=0;
+        if(hex) {
+            for(unsigned j=0;j<4;++j) {
+                char c=s[i+j]; unsigned d;
+                if(c>='0'&&c<='9') d=c-'0';
+                else if(c>='A'&&c<='F') d=c-'A'+10;
+                else if(c>='a'&&c<='f') d=c-'a'+10;
+                else return false;
+                v=v*16+d;
+            }
+        } else v=static_cast<unsigned char>(s[i]);
+        if(!nativeChar(uint16_t(v))||(!hex&&v>0x7E)) return false;
+        out.chars[out.length++]=uint16_t(v);
+    }
+    bool visible=false;
+    for(unsigned i=0;i<out.length;++i) if(out.chars[i]!=0x20&&out.chars[i]!=0x3000) visible=true;
+    return visible;
+}
+static void nativeUtf8Append(std::string &s,uint16_t c) {
+    if(c<0x80) s+=char(c);
+    else if(c<0x800) { s+=char(0xC0|(c>>6)); s+=char(0x80|(c&63)); }
+    else { s+=char(0xE0|(c>>12)); s+=char(0x80|((c>>6)&63)); s+=char(0x80|(c&63)); }
+}
+static std::string nativeUtf8(const NativeText &t) {
+    std::string out;
+    for(unsigned i=0;i<t.length&&i<8;++i) nativeUtf8Append(out,t.chars[i]);
+    return out;
+}
+struct NativeIO : NameReader {
+    virtual unsigned writePointer(U a,U expected,U value)=0;
+};
+static bool nativeWord(NameReader &r,U a,U &out) {
+    uint8_t b[4];
+    if(!r.read(a,b,4)) return false;
+    out=name32(b); return true;
+}
+static bool nativePoolText(NameReader &r,U p,std::string &out) {
+    out.clear();
+    if((p&1)||p<NATIVE_POOL_MIN||p>=NATIVE_POOL_END) return false;
+    for(unsigned i=0;i<=16;++i) {
+        uint8_t b[2];
+        if(uint64_t(p)+2*i+2>NATIVE_POOL_END||!r.read(p+2*i,b,2)) return false;
+        uint16_t c=name16(b);
+        if(!c) return !out.empty();
+        if(i==16||!nativeChar(c)) return false;
+        nativeUtf8Append(out,c);
+    }
+    return false;
+}
+static bool nativeGuard(NameReader &r) {
+    const U ids[]={8,9,0xA,0xB,0xC,0xD,0xE,0xF};
+    const U ptr[]={0x0048832A,0x00488358,0x00488968,0x00488BA0,0x00488496,0x00488AE8,0x00488710,0x00488BAA};
+    for(unsigned i=0;i<8;++i) {
+        U v; if(!nativeWord(r,nativeAddress(ids[i]),v)||v!=ptr[i]) return false;
+    }
+    U dash; std::string ghost,gamagon;
+    return nativeWord(r,NATIVE_DASH,dash)&&dash==0x2D&&
+        nativePoolText(r,ptr[2],ghost)&&ghost=="ゴースト"&&
+        nativePoolText(r,ptr[5],gamagon)&&gamagon=="ガメゴン";
+}
+struct NativeJournal {
+    U active[5]{};
+    bool fault=false;
+    unsigned set(NativeIO &r,U id,U target) {
+        int i=nativeIndex(id); U old;
+        if(fault||i<0||active[i]||!target||(target&1)||target==NATIVE_DASH||
+           !nativeGuard(r)||!nativeWord(r,nativeAddress(id),old)||old!=NATIVE_DASH) return 1;
+        unsigned rc=r.writePointer(nativeAddress(id),old,target);
+        if(rc==0) active[i]=target;
+        if(rc==2) { active[i]=target; fault=true; }
+        return rc;
+    }
+    unsigned restore(NativeIO &r,U id) {
+        int i=nativeIndex(id); U old;
+        if(fault||i<0||!active[i]||!nativeGuard(r)||
+           !nativeWord(r,nativeAddress(id),old)||old!=active[i]) return 1;
+        unsigned rc=r.writePointer(nativeAddress(id),old,NATIVE_DASH);
+        if(rc==0) active[i]=0;
+        if(rc==2) fault=true;
+        return rc;
+    }
+};
+
 struct NameHit { U address; uint16_t next; bool hasNext; };
 struct NameResults {
     std::vector<NameHit> hits[NAME_KEYS];
@@ -734,10 +837,15 @@ static std::string crewHex(U id) {
     char buf[12]; std::snprintf(buf,sizeof(buf),"%02lX",(unsigned long)id);
     return std::string(buf);
 }
-// Session-only plugin labels. Never write names into the game's memory.
-static std::string aliases[256];
+// Session-only plugin labels and native name display cache.
+static std::string aliases[256], tableNames[256], nativeNames[256];
 static std::string crewLabel(U id) {
-    std::string name=(id<=0xFF&&!aliases[id].empty())?aliases[id]:ship::crewName(id);
+    std::string name=ship::crewName(id);
+    if(id<=0xFF) {
+        if(!nativeNames[id].empty()) name=nativeNames[id];
+        else if(!aliases[id].empty()) name=aliases[id];
+        else if(!tableNames[id].empty()) name=tableNames[id];
+    }
     return crewHex(id)+" ("+std::to_string(id)+") "+name;
 }
 void crewReport(MenuEntry*) {
@@ -930,15 +1038,16 @@ void crewAlias(MenuEntry*) {
     MessageBox box(msg); box();
 }
 
-// Dedicated read-only reader. The game must be paused, pages already readable.
+// Bounded reader and dedicated five-entry pointer writer. Game must be paused.
 // Never call CheckAddress/ProtectRegion for this path; no permission changes.
-class GameNameReader final: public ship::NameReader {
+class GameNameReader final: public ship::NativeIO {
 public:
     bool read(U a,void *out,U size) override {
         if(!size||!out||!Process::IsPaused()) return false;
         uint64_t end=uint64_t(a)+size;
         if(!((a>=ship::NAME_STATIC_MIN&&end<=ship::NAME_STATIC_END)||
-             (a>=ship::NAME_RAM_MIN&&end<=ship::NAME_RAM_END))) return false;
+             (a>=ship::NAME_RAM_MIN&&end<=ship::NAME_RAM_END)||
+             (a>=ship::NATIVE_BASE&&end<=ship::nativeAddress(ship::NATIVE_LAST)+4))) return false;
         MemInfo info; PageInfo page;
         if(R_FAILED(svcQueryMemory(&info,&page,a))) return false;
         if(!(static_cast<U>(info.perm)&1)||a<info.base_addr||
@@ -948,8 +1057,29 @@ public:
         std::memcpy(out,reinterpret_cast<const void*>(uintptr_t(a)),size);
         return true;
     }
+
+    unsigned writePointer(U a,U expected,U value) override {
+        bool allowed=false;
+        for(U id:ship::nativeIds) if(a==ship::nativeAddress(id)) allowed=true;
+        if(!allowed||!Process::IsPaused()) return 1;
+        MemInfo info; PageInfo page;
+        if(R_FAILED(svcQueryMemory(&info,&page,a))||
+           (static_cast<U>(info.perm)&3)!=3||a<info.base_addr||
+           uint64_t(a)+4>uint64_t(info.base_addr)+info.size) return 1;
+        U old;
+        if(!ship::nativeWord(*this,a,old)||old!=expected) return 1;
+        *reinterpret_cast<volatile U*>(uintptr_t(a))=value;
+        U actual;
+        return ship::nativeWord(*this,a,actual)&&actual==value?0:2;
+    }
 };
 GameNameReader nameMemory;
+ship::NativeJournal nativeJournal;
+// Static session-lifetime memory: never point to a temporary keyboard string.
+// Each edit uses a fresh buffer; previously referenced strings are never overwritten.
+alignas(4) static uint16_t nativeBuffers[5][16][10]{};
+static unsigned nativeUsed[5]{};
+
 ship::NameResults nameResults;
 ship::NameLayout lastNameLayout{};
 ship::Crew nameLayoutCrew{};
@@ -962,6 +1092,102 @@ static bool nameDiagnosticReady(bool roster,ship::Crew *c=nullptr) {
     }
     return true;
 }
+
+static bool nativeReady() {
+    if(!nameDiagnosticReady(false)) return false;
+    if(nativeJournal.fault) { MessageBox("名前変更を停止しました。セーブせずゲームを再起動してください。")(); return false; }
+    if(!ship::nativeGuard(nameMemory)) { MessageBox("名前テーブルが実機確認値と一致しません。変更しません。")(); return false; }
+    return true;
+}
+static int chooseNative(const char *prompt) {
+    std::vector<std::string> items;
+    for(U id:ship::nativeIds) {
+        int i=ship::nativeIndex(id);
+        items.push_back(crewLabel(id)+(nativeJournal.active[i]?" [変更中]":""));
+    }
+    Keyboard kb(prompt,items);
+    int n=kb.Open(); return n>=0&&n<5?n:-1;
+}
+static void nativeResult(unsigned rc,const char *success) {
+    if(rc==0) { MessageBox box(success); box(); }
+    else if(rc==1) MessageBox("アドレス・元の値・書込権限の確認に失敗しました。書き込み中止。")();
+    else MessageBox("書き込み結果を確認できません。セーブせず再起動してください。")();
+}
+static bool nativeBufferPointer(uint16_t *p,U &out) {
+    uintptr_t a=reinterpret_cast<uintptr_t>(p);
+    if(!a||a>UINT32_MAX||(a&1)) return false;
+    out=U(a);
+    MemInfo info; PageInfo page;
+    if(R_FAILED(svcQueryMemory(&info,&page,out))) return false;
+    return (static_cast<U>(info.perm)&1)&&out>=info.base_addr&&
+        uint64_t(out)+20<=uint64_t(info.base_addr)+info.size;
+}
+void nativeSet(MenuEntry*) {
+    if(!nativeReady()) return;
+    int i=chooseNative("名前を変更する敵専用ID"); if(i<0) return;
+    U id=ship::nativeIds[i];
+    if(nativeJournal.active[i]) { MessageBox("先にこのIDの名前を元に戻してください。")(); return; }
+    Keyboard mode("ゲーム内表示名（試作）",std::vector<std::string>{
+        "既存名：ガメゴン（確認済み方式）","既存名：ゴースト","半角文字（最大8）","日本語：UTF16 16進数（最大8文字）"});
+    int m=mode.Open(); if(m<0||m>3) return;
+    ship::NativeText t; U ptr=0;
+    std::string name;
+    if(m<2) { ptr=m==0?0x00488AE8:0x00488968; name=m==0?"ガメゴン":"ゴースト"; }
+    else {
+        Keyboard kb(m==2?"半角1～8文字":"UTF16：例 30AB30E1（カメ）");
+        kb.SetMaxLength(m==2?8:32);
+        std::string input;
+        if(kb.Open(input)!=0) return;
+        if(!ship::nativeParse(input,m==3,t)) { MessageBox("入力形式が正しくありません。")(); return; }
+        name=ship::nativeUtf8(t);
+        if(nativeUsed[i]>=16) { MessageBox("このIDの自由入力は1起動16回までです。再起動してください。")(); return; }
+        uint16_t *buf=nativeBuffers[i][nativeUsed[i]];
+        if(!nativeBufferPointer(buf,ptr)) { MessageBox("名前用メモリを確認できません。")(); return; }
+    }
+    std::string msg=crewHex(id)+" → "+name+"\nゲーム内の名前参照を変更します。\nセーブせず試し、終了前に復元してください。";
+    if(!MessageBox(msg,DialogType::DialogYesNo)()) return;
+    if(!nativeReady()) return;
+    if(m>=2) {
+        uint16_t *buf=nativeBuffers[i][nativeUsed[i]++];
+        std::memcpy(buf,t.chars,sizeof(t.chars));
+    }
+    unsigned rc=nativeJournal.set(nameMemory,id,ptr);
+    if(rc==0) { nativeNames[id]=name; nameLayoutReady=false; }
+    nativeResult(rc,"変更しました。港の仲間画面を閉じ、開き直して確認してください。");
+}
+void nativeRestore(MenuEntry*) {
+    if(!nativeReady()) return;
+    int i=chooseNative("名前を元に戻すID"); if(i<0) return;
+    U id=ship::nativeIds[i];
+    if(!nativeJournal.active[i]) { MessageBox("この起動中の変更はありません。")(); return; }
+    if(!MessageBox("このIDの名前を「-」に戻しますか？",DialogType::DialogYesNo)()) return;
+    if(!nativeReady()) return;
+    unsigned rc=nativeJournal.restore(nameMemory,id);
+    if(rc==0) { nativeNames[id].clear(); tableNames[id].clear(); nameLayoutReady=false; }
+    nativeResult(rc,"元に戻しました。仲間画面を開き直してください。");
+}
+void nativeScan(MenuEntry*) {
+    if(!nativeReady()) return;
+    unsigned found=0;
+    for(U id=1;id<=ship::NATIVE_LAST;++id) {
+        if(!nativeNames[id].empty()) continue;
+        U ptr; std::string name;
+        tableNames[id].clear();
+        if(ship::nativeWord(nameMemory,ship::nativeAddress(id),ptr)&&
+           ship::nativePoolText(nameMemory,ptr,name)&&name!="-") { tableNames[id]=name; ++found; }
+    }
+    MessageBox("名前取得："+std::to_string(found)+"件\n対象：ID 01～5B\n全ID一覧に反映しました。存在・仲間化は未確認です。")();
+}
+void nativeStatus(MenuEntry*) {
+    std::string msg="今回の名前変更";
+    for(unsigned i=0;i<5;++i) {
+        U id=ship::nativeIds[i];
+        msg+="\n"+crewHex(id)+": "+(nativeJournal.active[i]?"変更中 "+nativeNames[id]:std::string("未変更"));
+    }
+    if(nativeJournal.fault) msg+="\n異常：再起動してください";
+    MessageBox box(msg); box();
+}
+
 static std::string hex16(uint16_t v) {
     char buf[8]; std::snprintf(buf,sizeof(buf),"%04X",unsigned(v)); return std::string(buf);
 }
@@ -976,6 +1202,7 @@ static std::string layoutSummary(const ship::NameLayout &l,const ship::Crew &c) 
     return msg;
 }
 void diagnoseNames(MenuEntry*) {
+    for(U ptr:nativeJournal.active) if(ptr) { MessageBox("名前診断は変更前の名前が必要です。先に全ての名前を復元してください。")(); return; }
     ship::Crew c{};
     if(!nameDiagnosticReady(true,&c)) return;
     if(!MessageBox("港の仲間編成画面で実行してください。\n確認済みの3人を編成すると解析できます。\n読み取りのみ実行しますか？",DialogType::DialogYesNo)()) return;
@@ -1075,7 +1302,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,2,0,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,2,1,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
     *m += new MenuEntry("こうげきを設定",nullptr,atk);
@@ -1102,6 +1329,12 @@ int main(void) {
     *crew += new MenuEntry("ID一覧から仲間を選ぶ",nullptr,crewCatalog);
     *crew += new MenuEntry("全ID一覧を確認（読み取りのみ）",nullptr,crewBrowse);
     *crew += new MenuEntry("表示名の仮登録（起動中のみ）",nullptr,crewAlias);
+    MenuFolder *native=new MenuFolder("ゲーム内の名前変更（試作）");
+    *native += new MenuEntry("敵専用キャラの名前を設定",nullptr,nativeSet);
+    *native += new MenuEntry("名前を元に戻す",nullptr,nativeRestore);
+    *native += new MenuEntry("名前テーブルから自動取得",nullptr,nativeScan);
+    *native += new MenuEntry("名前変更の状態を確認",nullptr,nativeStatus);
+    *crew += native;
     MenuFolder *names=new MenuFolder("名前データ診断（読取のみ）");
     *names += new MenuEntry("3人の表示名を診断",nullptr,diagnoseNames);
     *names += new MenuEntry("表示名診断の詳細",nullptr,diagnoseNameDetail);
