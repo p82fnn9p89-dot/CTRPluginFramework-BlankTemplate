@@ -8,6 +8,7 @@
 #include <climits>
 #include <cstdio>
 #include <utility>
+#include <algorithm>
 #ifndef SHIP_HOST_TEST
 #include "CTRPluginFramework.hpp"
 #include <3ds.h>
@@ -550,6 +551,117 @@ struct TacticDiff {
     bool currentA() const { return (phase%2)==1; }
 
 };
+
+
+// Read-only text reference diagnostics within explicitly bounded game regions.
+// Each page is permission-checked by the reader before it is copied.
+struct TextRange { U start,end; };
+static const TextRange tacticTextRanges[]={
+    {0x003E0000,0x004D0000}, {0x08100000,0x08230000}, {0x08400000,0x08600000}
+};
+static bool tacticTextAllowed(U a,U size) {
+    if(!size) return false;
+    uint64_t end=uint64_t(a)+size;
+    for(const auto &r:tacticTextRanges) if(a>=r.start&&end<=r.end) return true;
+    return false;
+}
+struct TacticTextKey { const char *label; const char16_t *text; unsigned count; };
+static const TacticTextKey tacticTextKeys[]={
+    {"A_PREFIX",u"やまなりに",5}, {"A_TAIL",u"ぶっぱなせ",5},
+    {"B_PREFIX",u"テキせんに",5}, {"B_TAIL",u"ダメージ",4}
+};
+constexpr unsigned TACTIC_TEXT_KEYS=4, TACTIC_TEXT_CAP=128, TACTIC_REF_CAP=512;
+struct TacticTextHit { U addr; unsigned key,units; bool phrase,exclamation,zero; };
+struct TacticTextRef { U addr,target; };
+struct TacticTextResults {
+    std::vector<TacticTextHit> hits;
+    std::vector<TacticTextRef> refs;
+    unsigned match[4]{},saved[4]{},full[2]{},readPages=0,unreadPages=0,refRead=0,refUnread=0,refTotal=0;
+};
+static bool tacticTextMatch(const uint8_t *b,unsigned available,const TacticTextKey &key) {
+    if(available<key.count*2) return false;
+    for(unsigned i=0;i<key.count;++i) if(name16(b+i*2)!=uint16_t(key.text[i])) return false;
+    return true;
+}
+static TacticTextHit tacticTextHit(U a,unsigned k,const uint8_t *b,unsigned available) {
+    unsigned units=tacticTextKeys[k].count;
+    bool phrase=false,exclamation=false;
+    if(k==0||k==2) {
+        unsigned pos=units;
+        while(pos<units+3&&2*pos+2<=available) {
+            uint16_t c=name16(b+2*pos);
+            if(c!=0x20&&c!=0x3000) break;
+            ++pos;
+        }
+        if(2*pos<=available&&tacticTextMatch(b+2*pos,available-2*pos,tacticTextKeys[k+1])) {
+            units=pos+tacticTextKeys[k+1].count;
+            phrase=true;
+        }
+    }
+    if(2*units+2<=available) {
+        uint16_t c=name16(b+2*units);
+        if(c==0x21||c==0xFF01) {exclamation=true;++units;}
+    }
+    bool zero=2*units+2<=available&&name16(b+2*units)==0;
+    return {a,k,units,phrase,exclamation,zero};
+}
+static void tacticTextScan(NameReader &r,TacticTextResults &out,bool runtime) {
+    out=TacticTextResults{};
+    std::vector<uint8_t> bytes(4096+64);
+    unsigned count=runtime?3:1;
+    for(unsigned ri=0;ri<count;++ri) {
+        auto range=tacticTextRanges[ri];
+        for(U a=range.start;a<range.end;a+=4096) {
+            if(!r.read(a,bytes.data(),4096)) {++out.unreadPages;continue;}
+            ++out.readPages; unsigned available=4096;
+            if(a+4096<range.end&&r.read(a+4096,bytes.data()+4096,64)) available+=64;
+            for(unsigned i=0;i<4096;i+=2) {
+                uint16_t first=name16(bytes.data()+i);
+                for(unsigned k=0;k<TACTIC_TEXT_KEYS;++k) {
+                    if(first!=uint16_t(tacticTextKeys[k].text[0])||
+                       !tacticTextMatch(bytes.data()+i,available-i,tacticTextKeys[k])) continue;
+                    ++out.match[k];
+                    auto hit=tacticTextHit(a+i,k,bytes.data()+i,available-i);
+                    if(hit.phrase) ++out.full[k/2];
+                    if(out.saved[k]<TACTIC_TEXT_CAP) {
+                        out.hits.push_back(hit);++out.saved[k];
+                    } else if(hit.phrase) {
+                        // Prefer a complete phrase over an earlier partial match.
+                        for(auto &old:out.hits) if(old.key==k&&!old.phrase) {old=hit;break;}
+                    }
+                }
+            }
+        }
+    }
+    std::sort(out.hits.begin(),out.hits.end(),[](const TacticTextHit &a,const TacticTextHit &b){return a.addr<b.addr;});
+    std::vector<U> targets;
+    // Leading text is a more useful pointer target than a common suffix.
+    // If a leading string is missing, keep suffixes as fallback for that tactic.
+    for(const auto &h:out.hits)
+        if(h.key%2==0||!out.match[h.key-1]) targets.push_back(h.addr);
+    if(targets.empty()) return;
+    std::sort(targets.begin(),targets.end());
+    targets.erase(std::unique(targets.begin(),targets.end()),targets.end());
+    std::vector<unsigned> perTarget(targets.size(),0);
+    for(unsigned ri=0;ri<count;++ri) {
+        auto range=tacticTextRanges[ri];
+        for(U a=range.start;a<range.end;a+=4096) {
+            if(!r.read(a,bytes.data(),4096)) {++out.refUnread;continue;}
+            ++out.refRead;
+            for(unsigned i=0;i<4096;i+=4) {
+                U v=name32(bytes.data()+i);
+                if(v<targets.front()||v>targets.back())continue;
+                auto it=std::lower_bound(targets.begin(),targets.end(),v);
+                if(it==targets.end()||*it!=v) continue;
+                ++out.refTotal;
+                size_t idx=it-targets.begin();
+                if(perTarget[idx]<16&&out.refs.size()<TACTIC_REF_CAP) {
+                    out.refs.push_back({a+i,v});++perTarget[idx];
+                }
+            }
+        }
+    }
+}
 
 struct NameHit { U address; uint16_t next; bool hasNext; };
 struct NameResults {
@@ -1674,6 +1786,125 @@ void battleTacticExport(MenuEntry*) {
 
 void battleTacticReset(MenuEntry*) { battleDiff.reset(); MessageBox("戦闘比較をリセットしました。")(); }
 
+
+class TacticTextReader final: public ship::NameReader {
+public:
+    bool read(U a,void *out,U size) override {
+        if(!out||!Process::IsPaused()||!ship::tacticTextAllowed(a,size)) return false;
+        MemInfo info; PageInfo page;
+        if(R_FAILED(svcQueryMemory(&info,&page,a)))return false;
+        if(!(static_cast<U>(info.perm)&1)||a<info.base_addr||
+           uint64_t(a)+size>uint64_t(info.base_addr)+info.size) return false;
+        std::memcpy(out,reinterpret_cast<const void*>(uintptr_t(a)),size);
+        return true;
+    }
+};
+static TacticTextReader tacticTextMemory;
+static ship::TacticTextResults tacticTextData;
+static bool tacticTextReady=false,tacticTextRuntime=false;
+static std::string tacticTextSummary() {
+    const auto &d=tacticTextData;
+    return "作戦1：前半 "+std::to_string(d.match[0])+" / 完全語句 "+std::to_string(d.full[0])+
+           "\n作戦2：前半 "+std::to_string(d.match[2])+" / 完全語句 "+std::to_string(d.full[1])+
+           "\n直接参照 "+std::to_string(d.refTotal)+"件"+
+           "\n未読ページ "+std::to_string(d.unreadPages)+"/"+std::to_string(d.refUnread)+
+           "\n上限あり・読み取りのみ";
+}
+void tacticTextSearch(MenuEntry*) {
+    if(!nameDiagnosticReady(false))return;
+    Keyboard kb("作戦名・参照元検索",std::vector<std::string>{
+        "固定データのみ（003E～004C）","固定＋戦闘RAM（推奨：船バトル中）"});
+    int n=kb.Open(); if(n<0||n>1)return;
+    if(!MessageBox("やまなりに／テキせんに など4語句を検索します。\n数秒～数十秒かかることがあります。\nゲームの作戦画面で実行してください。",DialogType::DialogYesNo)())return;
+    if(!nameDiagnosticReady(false))return;
+    tacticTextReady=false;tacticTextRuntime=n==1;
+    ship::tacticTextScan(tacticTextMemory,tacticTextData,tacticTextRuntime);
+    tacticTextReady=true;
+    MessageBox box(tacticTextSummary());box();
+}
+void tacticTextReport(MenuEntry*) {
+    if(!tacticTextReady) {MessageBox("先に作戦名検索を実行してください。")();return;}
+    MessageBox box(tacticTextSummary());box();
+}
+static std::string tacticTextKeyName(unsigned k) {
+    switch(k) {case 0:return "やまなりに";case 1:return "ぶっぱなせ";case 2:return "テキせんに";default:return "ダメージ";}
+}
+void tacticTextList(MenuEntry*) {
+    if(!tacticTextReady||tacticTextData.hits.empty()) {MessageBox("文字列候補なし。")();return;}
+    std::vector<std::string> items;
+    for(unsigned k=0;k<4;++k) items.push_back(tacticTextKeyName(k)+" "+std::to_string(tacticTextData.match[k])+"件");
+    Keyboard kb("表示する候補",items);int k=kb.Open();if(k<0||k>=4)return;
+    items.clear();
+    for(const auto &h:tacticTextData.hits) if(h.key==unsigned(k)) items.push_back(hex8(h.addr)+(h.phrase?" 全体":" 部分"));
+    if(items.empty()) {MessageBox("候補なし")();return;}
+    Keyboard list("検索結果（最大128件）",items);list.Open();
+}
+static std::string textContext(U a,unsigned words,unsigned before) {
+    // The report stores only a short bounded neighborhood around matched words.
+    std::string out;
+    for(unsigned i=0;i<words;++i) {
+        U pos=a-before+i*4,v;
+        if(i)out+=" ";
+        out+=ship::nativeWord(tacticTextMemory,pos,v)?hex8(v):"????????";
+    }
+    return out;
+}
+static bool tacticTextWrite(const std::string &path) {
+    std::string data="Slime MoriMori 3 JP v0.2.5 - tactic text references\nTITLE=000400000005C300\nMODE=";
+    data+=(tacticTextRuntime?"STATIC_AND_RAM":"STATIC_ONLY");
+    const auto &d=tacticTextData;
+    data+="\nTEXT_PAGES_READ="+std::to_string(d.readPages)+" SKIPPED="+std::to_string(d.unreadPages);
+    data+="\nREF_PAGES_READ="+std::to_string(d.refRead)+" SKIPPED="+std::to_string(d.refUnread);
+    for(unsigned k=0;k<4;++k) {
+        data+="\n"+std::string(ship::tacticTextKeys[k].label)+" MATCHES="+std::to_string(d.match[k])+" SAVED="+std::to_string(d.saved[k]);
+    }
+    data+="\nFULL_A="+std::to_string(d.full[0])+" FULL_B="+std::to_string(d.full[1]);
+    data+="\nREF_TOTAL="+std::to_string(d.refTotal)+" REF_SAVED="+std::to_string(d.refs.size());
+    data+="\nTEXT: address key FULL PHRASE_EXCL ZERO context (4 bytes, begins at address-8)\n";
+    // Capture contexts at search time? Recheck the actual text before including live context.
+    // Text/refs remain read-only, report moved addresses explicitly.
+    for(const auto &h:d.hits) {
+        uint8_t buf[64]; unsigned length=h.units*2;
+        bool live=length<=sizeof(buf)&&tacticTextMemory.read(h.addr,buf,length)&&
+                  ship::tacticTextMatch(buf,length,ship::tacticTextKeys[h.key]);
+        data+=hex8(h.addr)+" "+ship::tacticTextKeys[h.key].label+" "+(h.phrase?"1":"0")+" "+(h.exclamation?"1":"0")+" "+(h.zero?"1":"0");
+        data+=" "+(live?textContext(h.addr,10,8):std::string("STALE_OR_UNREADABLE"))+"\n";
+    }
+    data+="REF: address -> target  context (4 bytes, begins at address-16)\n";
+    for(const auto &r:d.refs) {
+        U now;
+        bool live=ship::nativeWord(tacticTextMemory,r.addr,now)&&now==r.target;
+        data+=hex8(r.addr)+" -> "+hex8(r.target)+" "+(live?textContext(r.addr,12,16):std::string("STALE_OR_UNREADABLE"))+"\n";
+    }
+    if(File::Exists(path)!=0)return false;
+    File f;if(File::Open(f,path,File::RWC|File::SYNC)!=0)return false;
+    bool ok=true;
+    for(size_t pos=0;pos<data.size();pos+=4096) {
+        U n=U(std::min<size_t>(4096,data.size()-pos));
+        if(f.Write(data.data()+pos,n)!=0){ok=false;break;}
+    }
+    if(ok)ok=f.Flush()==0&&f.GetSize()==data.size();
+    if(f.Close()!=0)ok=false;
+    return ok;
+}
+void tacticTextExport(MenuEntry*) {
+    if(!tacticTextReady||!nameDiagnosticReady(false)) {MessageBox("先に作戦名検索を実行してください。")();return;}
+    std::string path,filename;
+    for(unsigned i=0;i<100;++i) {
+        char n[32];std::snprintf(n,sizeof(n),"tactic_text_%02u.txt",i);
+        filename=n;path="/luma/plugins/000400000005C300/"+filename;
+        int exists=File::Exists(path);
+        if(exists==0)break;
+        if(exists!=1){MessageBox("SDフォルダを確認できません。")();return;}
+        path.clear();
+    }
+    if(path.empty()){MessageBox("出力先が満杯です。")();return;}
+    if(!MessageBox("作戦名と参照候補をSDに保存しますか？\n検索後の同じ画面で実行してください。",DialogType::DialogYesNo)())return;
+    if(tacticTextWrite(path)) {
+        MessageBox box("TXT保存成功\n"+filename+"\n/luma/plugins/000400000005C300/");box();
+    } else MessageBox("TXT保存失敗。途中のファイルが残る場合があります。")();
+}
+
 static std::string hex16(uint16_t v) {
     char buf[8]; std::snprintf(buf,sizeof(buf),"%04X",unsigned(v)); return std::string(buf);
 }
@@ -1788,7 +2019,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,2,4,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,2,5,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -1843,6 +2074,12 @@ int main(void) {
     *bt += new MenuEntry("候補をTXTに保存",nullptr,battleTacticExport);
     *bt += new MenuEntry("比較をリセット",nullptr,battleTacticReset);
     *ability += bt;
+    MenuFolder *tt=new MenuFolder("作戦名・参照元検索（読取のみ）");
+    *tt += new MenuEntry("作戦名と参照先を検索",nullptr,tacticTextSearch);
+    *tt += new MenuEntry("検索結果の集計",nullptr,tacticTextReport);
+    *tt += new MenuEntry("作戦名候補の一覧",nullptr,tacticTextList);
+    *tt += new MenuEntry("作戦名・参照先をTXT保存",nullptr,tacticTextExport);
+    *ability += tt;
     *crew += ability;
     MenuFolder *names=new MenuFolder("名前データ診断（読取のみ）");
     *names += new MenuEntry("3人の表示名を診断",nullptr,diagnoseNames);
