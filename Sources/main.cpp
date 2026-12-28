@@ -405,6 +405,66 @@ struct NativeJournal {
     }
 };
 
+
+// Portable profile: only IDs and UTF-16 units, never saved RAM pointers.
+struct NativeProfile { U generation=0; NativeText names[5]; };
+constexpr unsigned PROFILE_SIZE=116;
+static void put32(uint8_t *p,U v) { for(unsigned i=0;i<4;++i) p[i]=uint8_t(v>>(i*8)); }
+static U profileCRC(const uint8_t *p,unsigned n) {
+    U v=0xFFFFFFFF;
+    for(unsigned i=0;i<n;++i) { v^=p[i]; for(unsigned j=0;j<8;++j) v=(v>>1)^((v&1)?0xEDB88320:0); }
+    return ~v;
+}
+static bool profileNameValid(const NativeText &t) {
+    if(t.length>8) return false;
+    bool visible=false;
+    for(unsigned j=0;j<9;++j) {
+        uint16_t c=t.chars[j];
+        if(j<t.length) { if(!nativeChar(c)) return false; if(c!=0x20&&c!=0x3000) visible=true; }
+        else if(c) return false;
+    }
+    return !t.length||visible;
+}
+static bool profileEncode(const NativeProfile &p,uint8_t *b) {
+    if(!p.generation) return false;
+    std::memset(b,0,PROFILE_SIZE);
+    std::memcpy(b,"SM3NJP01",8); put32(b+8,p.generation);
+    for(unsigned i=0;i<5;++i) {
+        const NativeText &t=p.names[i]; if(!profileNameValid(t)) return false;
+        unsigned off=12+i*20; b[off]=uint8_t(nativeIds[i]); b[off+1]=uint8_t(t.length);
+        for(unsigned j=0;j<9;++j) { b[off+2+j*2]=uint8_t(t.chars[j]); b[off+3+j*2]=uint8_t(t.chars[j]>>8); }
+    }
+    put32(b+112,profileCRC(b,112)); return true;
+}
+static bool profileDecode(const uint8_t *b,NativeProfile &out) {
+    if(std::memcmp(b,"SM3NJP01",8)||name32(b+112)!=profileCRC(b,112)) return false;
+    NativeProfile p; p.generation=name32(b+8); if(!p.generation) return false;
+    for(unsigned i=0;i<5;++i) {
+        unsigned off=12+i*20; if(b[off]!=nativeIds[i]) return false;
+        p.names[i].length=b[off+1];
+        for(unsigned j=0;j<9;++j) p.names[i].chars[j]=name16(b+off+2+j*2);
+        if(!profileNameValid(p.names[i])) return false;
+    }
+    out=p; return true;
+}
+struct AbilityRecord { U a,word[7]; };
+static std::vector<AbilityRecord> abilityCandidates(NameReader &r,U id,U expected) {
+    std::vector<AbilityRecord> result;
+    // Observed 0x1C-byte candidate records near 003F6480 / 003F6B64.
+    // No assertion that these fields are tactics or skills.
+    for(U a=0x003F6000;a+28<=0x003F8000;a+=4) {
+        uint8_t b[28]; if(!r.read(a,b,4)||name32(b)!=id||!r.read(a,b,28)) continue;
+        if(name32(b+4)!=expected) continue;
+        U ref=name32(b+8);
+        if(ref<0x00450000||ref>=0x004B0000) continue;
+        if(result.size()>=24) break;
+        AbilityRecord rec{}; rec.a=a;
+        for(unsigned i=0;i<7;++i) rec.word[i]=name32(b+i*4);
+        result.push_back(rec);
+    }
+    return result;
+}
+
 struct NameHit { U address; uint16_t next; bool hasNext; };
 struct NameResults {
     std::vector<NameHit> hits[NAME_KEYS];
@@ -1079,6 +1139,7 @@ ship::NativeJournal nativeJournal;
 // Each edit uses a fresh buffer; previously referenced strings are never overwritten.
 alignas(4) static uint16_t nativeBuffers[5][16][10]{};
 static unsigned nativeUsed[5]{};
+static ship::NativeText currentNames[5];
 
 ship::NameResults nameResults;
 ship::NameLayout lastNameLayout{};
@@ -1132,7 +1193,11 @@ void nativeSet(MenuEntry*) {
     int m=mode.Open(); if(m<0||m>3) return;
     ship::NativeText t; U ptr=0;
     std::string name;
-    if(m<2) { ptr=m==0?0x00488AE8:0x00488968; name=m==0?"ガメゴン":"ゴースト"; }
+    if(m<2) {
+        ptr=m==0?0x00488AE8:0x00488968;
+        ship::nativeParse(m==0?"30AC30E130B430F3":"30B430FC30B930C8",true,t);
+        name=ship::nativeUtf8(t);
+    }
     else {
         Keyboard kb(m==2?"半角1～8文字":"UTF16：例 30AB30E1（カメ）");
         kb.SetMaxLength(m==2?8:32);
@@ -1152,7 +1217,7 @@ void nativeSet(MenuEntry*) {
         std::memcpy(buf,t.chars,sizeof(t.chars));
     }
     unsigned rc=nativeJournal.set(nameMemory,id,ptr);
-    if(rc==0) { nativeNames[id]=name; nameLayoutReady=false; }
+    if(rc==0) { nativeNames[id]=name; currentNames[i]=t; nameLayoutReady=false; }
     nativeResult(rc,"変更しました。港の仲間画面を閉じ、開き直して確認してください。");
 }
 void nativeRestore(MenuEntry*) {
@@ -1163,7 +1228,7 @@ void nativeRestore(MenuEntry*) {
     if(!MessageBox("このIDの名前を「-」に戻しますか？",DialogType::DialogYesNo)()) return;
     if(!nativeReady()) return;
     unsigned rc=nativeJournal.restore(nameMemory,id);
-    if(rc==0) { nativeNames[id].clear(); tableNames[id].clear(); nameLayoutReady=false; }
+    if(rc==0) { nativeNames[id].clear(); tableNames[id].clear(); currentNames[i]=ship::NativeText{}; nameLayoutReady=false; }
     nativeResult(rc,"元に戻しました。仲間画面を開き直してください。");
 }
 void nativeScan(MenuEntry*) {
@@ -1186,6 +1251,169 @@ void nativeStatus(MenuEntry*) {
     }
     if(nativeJournal.fault) msg+="\n異常：再起動してください";
     MessageBox box(msg); box();
+}
+
+
+// Two alternating SD files; write and verify the inactive copy first.
+// Deliberately separate from the game's save data.
+static const char *profilePaths[2]={
+    "/luma/plugins/000400000005C300/shipnames.a",
+    "/luma/plugins/000400000005C300/shipnames.b"
+};
+static int profileSlot=-1;
+static bool profileLoaded=false,profileError=false;
+static ship::NativeProfile savedProfile;
+static std::string profileStatus="未読込";
+static int profileReadFile(int slot,ship::NativeProfile &p) {
+    int exists=File::Exists(profilePaths[slot]);
+    if(exists==0) return 0;
+    if(exists!=1) return -1;
+    File f;
+    if(File::Open(f,profilePaths[slot],File::READ)!=0) return -1;
+    uint8_t raw[ship::PROFILE_SIZE];
+    bool ok=f.GetSize()==sizeof(raw)&&f.Read(raw,sizeof(raw))==0;
+    if(f.Close()!=0) ok=false;
+    return ok&&ship::profileDecode(raw,p)?1:-1;
+}
+static bool profileLoad() {
+    ship::NativeProfile a,b;
+    int ra=profileReadFile(0,a),rb=profileReadFile(1,b);
+    profileLoaded=true; profileSlot=-1; savedProfile=ship::NativeProfile{};
+    // A damaged copy could be a newer clear operation: never auto-load stale data.
+    profileError=ra<0||rb<0||(ra==1&&rb==1&&a.generation==b.generation);
+    if(profileError) { profileStatus="SD設定異常：自動適用停止"; return false; }
+    if(ra==1&&(rb!=1||a.generation>b.generation)) { savedProfile=a; profileSlot=0; }
+    else if(rb==1) { savedProfile=b; profileSlot=1; }
+    profileStatus=profileSlot<0?"保存なし":"読込済み";
+    return true;
+}
+static bool profileWrite(const ship::NativeProfile &requested) {
+    if(!profileLoaded&&!profileLoad()) return false;
+    if(profileError||savedProfile.generation==UINT32_MAX) return false;
+    ship::NativeProfile next=requested; next.generation=savedProfile.generation+1;
+    uint8_t raw[ship::PROFILE_SIZE]; if(!ship::profileEncode(next,raw)) return false;
+    int target=profileSlot==0?1:0;
+    File f;
+    if(File::Open(f,profilePaths[target],File::RWC|File::TRUNCATE|File::SYNC)!=0) {profileLoaded=false;return false;}
+    bool ok=f.Write(raw,sizeof(raw))==0;
+    if(ok) ok=f.Flush()==0;
+    if(f.Close()!=0) ok=false;
+    ship::NativeProfile check; uint8_t back[ship::PROFILE_SIZE];
+    if(!ok||profileReadFile(target,check)!=1||!ship::profileEncode(check,back)||
+       std::memcmp(raw,back,sizeof(raw))) { profileLoaded=false; profileStatus="保存確認失敗"; return false; }
+    savedProfile=next; profileSlot=target; profileStatus="保存済み"; return true;
+}
+static unsigned applyProfileOne(unsigned i,const ship::NativeText &t) {
+    if(!t.length||!ship::profileNameValid(t)||nativeJournal.active[i]||nativeUsed[i]>=16) return 1;
+    uint16_t *buf=nativeBuffers[i][nativeUsed[i]];
+    U ptr; if(!nativeBufferPointer(buf,ptr)) return 1;
+    ++nativeUsed[i]; std::memcpy(buf,t.chars,sizeof(t.chars));
+    U id=ship::nativeIds[i];
+    unsigned rc=nativeJournal.set(nameMemory,id,ptr);
+    if(rc==0) { currentNames[i]=t; nativeNames[id]=ship::nativeUtf8(t); nameLayoutReady=false; }
+    return rc;
+}
+static void profileApply() {
+    if(!profileLoaded&&!profileLoad()) return;
+    if(profileError) return;
+    if(profileSlot<0) { profileStatus="保存なし"; return; }
+    if(!Process::IsPaused()||engine.armed||nativeJournal.fault||!ship::nativeGuard(nameMemory)) {
+        profileStatus="適用保留：メニューで再適用"; return;
+    }
+    unsigned done=0,skip=0;
+    for(unsigned i=0;i<5;++i) if(savedProfile.names[i].length) {
+        if(nativeJournal.active[i]) {
+            if(currentNames[i].length==savedProfile.names[i].length&&
+               !std::memcmp(currentNames[i].chars,savedProfile.names[i].chars,sizeof(currentNames[i].chars))) ++done;
+            else ++skip;
+            continue;
+        }
+        unsigned rc=applyProfileOne(i,savedProfile.names[i]);
+        if(!rc) ++done; else ++skip;
+        if(rc==2) { profileStatus="適用異常：セーブせず再起動"; return; }
+    }
+    profileStatus="適用 "+std::to_string(done)+"件 / 保留 "+std::to_string(skip)+"件";
+}
+void profileFirstOpening() { if(profileLoad()) profileApply(); }
+void profileSave(MenuEntry*) {
+    if(!nativeReady()) return;
+    ship::NativeProfile p; unsigned count=0;
+    for(unsigned i=0;i<5;++i) if(nativeJournal.active[i]) {
+        U actual;
+        if(!ship::nativeWord(nameMemory,ship::nativeAddress(ship::nativeIds[i]),actual)||
+           actual!=nativeJournal.active[i]||!currentNames[i].length||!ship::profileNameValid(currentNames[i])) {
+            MessageBox("変更中の名前が現在の参照と一致しません。保存中止。")(); return;
+        }
+        p.names[i]=currentNames[i]; ++count;
+    }
+    if(!count) { MessageBox("変更中の名前がありません。削除は保存名の消去を選んでください。")(); return; }
+    if(!MessageBox("現在変更中の"+std::to_string(count)+"件で保存設定を置き換えます。\n次回起動後の最初のSELECTで再適用しますか？",DialogType::DialogYesNo)()) return;
+    if(profileWrite(p)) MessageBox("SDに保存しました。仲間画面を開き直して確認してください。")();
+    else MessageBox("SD保存失敗。設定ファイルの状態を確認してください。")();
+}
+void profileManual(MenuEntry*) {
+    if(!nativeReady()) return;
+    if(profileLoad()) profileApply();
+    MessageBox box(profileStatus+"\n仲間画面を開き直してください。"); box();
+}
+void profileClear(MenuEntry*) {
+    if(!MessageBox("保存設定のみ消去しますか？\n現在変更中の名前は別途復元してください。",DialogType::DialogYesNo)()) return;
+    ship::NativeProfile empty;
+    if(profileWrite(empty)) MessageBox("保存名を消去しました。次回の自動適用なし。")();
+    else MessageBox("消去失敗：SD設定ファイルを確認してください。")();
+}
+void profileReport(MenuEntry*) {
+    if(!profileLoaded) profileLoad();
+    std::string msg=profileStatus;
+    for(unsigned i=0;i<5;++i) msg+="\n"+crewHex(ship::nativeIds[i])+": "+(savedProfile.names[i].length?ship::nativeUtf8(savedProfile.names[i]):"未保存");
+    MessageBox box(msg); box();
+}
+void abilityRecord(MenuEntry*) {
+    if(!nativeReady()) return;
+    U id; if(!chooseCatalog(id)||id>ship::NATIVE_LAST) return;
+    // Search original pointer; native name changes do not change this table's records.
+    U expected;
+    int i=ship::nativeIndex(id);
+    if(i>=0) expected=ship::NATIVE_DASH;
+    else if(!ship::nativeWord(nameMemory,ship::nativeAddress(id),expected)) return;
+    auto results=ship::abilityCandidates(nameMemory,id,expected);
+    if(results.empty()) { MessageBox("構造候補が見つかりません。読み取りのみ。")(); return; }
+    std::vector<std::string> choices;
+    for(const auto &r:results) choices.push_back(hex8(r.a)+"  "+hex8(r.word[2]));
+    Keyboard kb("ID "+crewHex(id)+" の構造候補（読取のみ）",choices);
+    int n=kb.Open(); if(n<0||unsigned(n)>=results.size()) return;
+    const auto &r=results[n]; std::string msg="候補: "+hex8(r.a);
+    for(unsigned j=0;j<7;++j) msg+="\n+"+crewHex(j*4)+": "+hex8(r.word[j]);
+    MessageBox box(msg); box();
+}
+constexpr U TACTIC_START=0x0817E300, TACTIC_SIZE=0x200;
+static uint8_t tacticBefore[TACTIC_SIZE];
+static ship::Crew tacticCrew{};
+static bool tacticCaptured=false;
+static std::vector<std::string> tacticChanges;
+void tacticCapture(MenuEntry*) {
+    ship::Crew c{};
+    if(!nameDiagnosticReady(true,&c)) return;
+    tacticCaptured=nameMemory.read(TACTIC_START,tacticBefore,TACTIC_SIZE);
+    tacticCrew=c; tacticChanges.clear();
+    if(tacticCaptured) MessageBox("比較前を記録しました。\nゲーム内で作戦を1つ変更し、比較を実行してください。")();
+    else MessageBox("読み取り失敗")();
+}
+void tacticCompare(MenuEntry*) {
+    ship::Crew c{};
+    if(!tacticCaptured||!nameDiagnosticReady(true,&c)||!ship::crewSame(c,tacticCrew)) { MessageBox("同じ編成で比較前の記録を実行してください。")(); return; }
+    uint8_t after[TACTIC_SIZE];
+    if(!nameMemory.read(TACTIC_START,after,TACTIC_SIZE)) { MessageBox("読み取り失敗")(); return; }
+    tacticChanges.clear();
+    for(unsigned i=0;i<TACTIC_SIZE;i+=4) {
+        U a=ship::name32(tacticBefore+i),b=ship::name32(after+i);
+        if(a!=b) tacticChanges.push_back(hex8(TACTIC_START+i)+": "+hex8(a)+" → "+hex8(b));
+    }
+    MessageBox("変化 "+std::to_string(tacticChanges.size())+"件\n作戦の値と確定はしていません。\n読み取りのみ。")();
+}
+void tacticList(MenuEntry*) {
+    if(tacticChanges.empty()) { MessageBox("変化候補なし")(); return; }
+    Keyboard kb("変化した4バイト値",tacticChanges); kb.Open();
 }
 
 static std::string hex16(uint16_t v) {
@@ -1302,8 +1530,9 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,2,1,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,2,2,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
+    m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
     *m += new MenuEntry("こうげきを設定",nullptr,atk);
     *m += new MenuEntry("はやさを設定",nullptr,spd);
@@ -1334,7 +1563,17 @@ int main(void) {
     *native += new MenuEntry("名前を元に戻す",nullptr,nativeRestore);
     *native += new MenuEntry("名前テーブルから自動取得",nullptr,nativeScan);
     *native += new MenuEntry("名前変更の状態を確認",nullptr,nativeStatus);
+    *native += new MenuEntry("現在の名前をSDに保存",nullptr,profileSave);
+    *native += new MenuEntry("保存名を読み込み・再適用",nullptr,profileManual);
+    *native += new MenuEntry("保存名の確認",nullptr,profileReport);
+    *native += new MenuEntry("保存名の消去",nullptr,profileClear);
     *crew += native;
+    MenuFolder *ability=new MenuFolder("特殊能力・作戦の調査（読取のみ）");
+    *ability += new MenuEntry("キャラ構造の候補を調査",nullptr,abilityRecord);
+    *ability += new MenuEntry("作戦変更前のデータを記録",nullptr,tacticCapture);
+    *ability += new MenuEntry("作戦変更後のデータを比較",nullptr,tacticCompare);
+    *ability += new MenuEntry("変化したアドレスを確認",nullptr,tacticList);
+    *crew += ability;
     MenuFolder *names=new MenuFolder("名前データ診断（読取のみ）");
     *names += new MenuEntry("3人の表示名を診断",nullptr,diagnoseNames);
     *names += new MenuEntry("表示名診断の詳細",nullptr,diagnoseNameDetail);
