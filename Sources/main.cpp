@@ -161,12 +161,14 @@ static bool displaySame(Memory &m,const Display &d) {
 }
 
 // Derive delta from displayed stats, not assumed part bonuses.
+// v0.1.6 experimental equipment limits; battle input range is unchanged.
+constexpr U EQUIP_MAX_HP=30000, EQUIP_MAX_ATK=5000, EQUIP_MAX_SPD=1000;
 static bool equipTarget(const Equip &old,const Equip &screen,const Equip &target,Equip &out) {
     // Conservative experimental limits for this separate persistent record.
     if (!screen.hp||!screen.atk||!screen.spd ||
         screen.hp>100000||screen.atk>100000||screen.spd>100000 ||
         !target.hp||!target.atk||!target.spd ||
-        target.hp>10000||target.atk>1000||target.spd>500) return false;
+        target.hp>EQUIP_MAX_HP||target.atk>EQUIP_MAX_ATK||target.spd>EQUIP_MAX_SPD) return false;
     int64_t hp=int64_t(old.hp)+int64_t(target.hp)-screen.hp;
     double a=double(number(old.atk))+(double(target.atk)-screen.atk)/100.0;
     double b=double(number(old.spd))+(double(target.spd)-screen.spd)/100.0;
@@ -421,7 +423,7 @@ void equipApplyCommon(bool automatic) {
        !readDisplayed(screen.spd,"装備画面に表示されているはやさ",160)) return;
     ship::Equip target{engine.cfg.hp,engine.cfg.atk,engine.cfg.spd};
     if(!ship::equipTarget(old,screen,target,next)) {
-        MessageBox("試作版の範囲外、または内部値が負になります。\nHP 1～10000 / 攻撃 1～1000 / 速度 1～500")(); return;
+        MessageBox("試作版の範囲外、または内部値が負になります。\nHP 1～30000 / 攻撃 1～5000 / 速度 1～1000")(); return;
     }
     std::string s=automatic?"取得値が実際の表示と同じ時だけYes。\n":"3項目を一度だけ変更します。\n";
     s+="HP: "+std::to_string(screen.hp)+" → "+std::to_string(target.hp);
@@ -460,7 +462,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,1,5,"Ship Stats JP - test\n日本版専用・試作版\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,1,6,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
     *m += new MenuEntry("こうげきを設定",nullptr,atk);
