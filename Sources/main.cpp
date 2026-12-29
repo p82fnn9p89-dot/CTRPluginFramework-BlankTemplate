@@ -1155,6 +1155,164 @@ static void codeCollect(CodePages &r,CodeReport &d) {
     std::stable_sort(d.refs.begin(),d.refs.end(),[](const CodeRef&a,const CodeRef&b){return a.rank>b.rank;});
 }
 
+// v0.3.0: candidate global message-table indices and pointer chains.
+// The base is a hypothesis verified against the user's observed memory bytes;
+// no conclusion about tactic/action IDs is made.
+constexpr U MSG_BASE=0x004C07F8;
+static U msgIndex(unsigned k,unsigned j){return (pairSlots[k][j]-MSG_BASE)/4;}
+static U msgNumber(unsigned cls) {
+    if(cls==7)return (0x004C3148-MSG_BASE)/4;
+    if(cls<=6)return msgIndex((cls-1)/2,(cls-1)%2);
+    return 4*msgNumber(cls-7); // 8..14 byte-offset equivalents
+}
+static unsigned msgClass(U v) {
+    if(v<0xA50||v>0x29A0)return 0;
+    for(unsigned i=1;i<=14;++i)if(msgNumber(i)==v)return i;
+    return 0;
+}
+static unsigned msgPtr(U v) {
+    if(v==MSG_BASE)return 1;
+    if(!(v&3)&&v>=0x004C07E8&&v<=0x004C0810)return 2;
+    if(v==0x004C3148)return 3;
+    for(unsigned k=0;k<3;++k)for(unsigned j=0;j<2;++j) {
+        if(v==pairSlots[k][j])return 3;
+        if(v==pairTexts[k][j])return 4;
+    }
+    return 0;
+}
+struct MsgRaw {U addr,value;unsigned width,cls;};
+struct MsgCode {U addr,value,op,op2,literal;unsigned cls,kind;bool pointer;};
+struct MsgChain {U addr,via,target;};
+struct MsgPair {U a,b,va,vb;unsigned width,character;};
+struct MsgReport {
+    std::vector<MsgRaw> pointers,numbers;
+    std::vector<MsgCode> code;
+    std::vector<MsgChain> chains;
+    std::vector<MsgPair> pairs;
+    unsigned num16[15]{},num32[15]{},numSaved[3][15]{},wideSaved[3][15]{},codeSaved[19]{},ptrSaved[3][5]{},pairSaved[3]{};
+    unsigned pages=0,unread=0,chainPages=0,chainUnread=0,codeTotal=0,ptrTotal=0,chainTotal=0,pairTotal=0;
+    bool guard=false;
+};
+static bool msgGuard(NameReader &r) {
+    if(!tableAnchors(r))return false;
+    const U addresses[]={0x004C07F0,0x004C07F4,MSG_BASE,MSG_BASE+4,MSG_BASE+8};
+    const U expected[]={0xFFFFFFFF,0xFFFFFFFF,0x004ADB9E,0x004A8E44,0x004ACA88};
+    for(unsigned i=0;i<5;++i){U v;if(!nativeWord(r,addresses[i],v)||v!=expected[i])return false;}
+    for(unsigned k=0;k<3;++k)for(unsigned j=0;j<2;++j){U v;if(!nativeWord(r,pairSlots[k][j],v)||v!=pairTexts[k][j])return false;}
+    return true;
+}
+static void msgAddCode(MsgReport &d,U addr,U v,U op,U op2,U literal,unsigned kind) {
+    unsigned cls=msgClass(v),p=msgPtr(v);
+    if(!cls&&!p)return;
+    if(p)cls=p;
+    ++d.codeTotal;
+    unsigned bucket=p?14+p:cls;
+    if(d.codeSaved[bucket]>=40)return;
+    ++d.codeSaved[bucket];
+    d.code.push_back({addr,v,op,op2,literal,cls,kind,p!=0});
+}
+static bool msgImmediate(U op,U &v) {
+    if((op>>28)==15||(op&0x0E000000)!=0x02000000)return false;
+    unsigned k=(op>>21)&15;
+    if(k!=2&&k!=4&&k!=10&&k!=12&&k!=13)return false;
+    v=codeArmImm(op);return true;
+}
+static void msgScanCode(NameReader &r,MsgReport &d,U p,const uint8_t *b) {
+    for(unsigned i=0;i<4096;i+=4) {
+        U a=p+i,op=name32(b+i),v,lit;
+        if(codeArmLiteral(op,a,lit)) {
+            bool ok=false;
+            if(lit>=p&&lit+4<=p+4096){v=name32(b+lit-p);ok=true;}
+            else ok=nativeWord(r,lit,v);
+            if(ok)msgAddCode(d,a,v,op,0,lit,0);
+        }
+        if(msgImmediate(op,v))msgAddCode(d,a,v,op,0,0,1);
+        if(i+8<=4096) {
+            U op2=name32(b+i+4);
+            if(codeArmBuild(op,op2,v))msgAddCode(d,a,v,op,op2,0,2);
+        }
+        if(codeArmAdr(op,a,v))msgAddCode(d,a,v,op,0,0,3);
+    }
+    for(unsigned i=0;i<4096;i+=2) {
+        U a=p+i,v,lit;uint16_t op=name16(b+i);
+        if(codeThumbLiteral(op,a,lit)) {
+            bool ok=false;
+            if(lit>=p&&lit+4<=p+4096){v=name32(b+lit-p);ok=true;}
+            else ok=nativeWord(r,lit,v);
+            if(ok)msgAddCode(d,a,v,op,0,lit,4);
+        }
+    }
+}
+static void msgScanPairs(MsgReport &d,U p,const uint8_t *b,unsigned w,unsigned region) {
+    for(unsigned i=0;i+w<=4096;i+=w) {
+        U v=w==2?name16(b+i):name32(b+i);
+        unsigned c=msgClass(v);
+        if(!c||c==7||c==14)continue;
+        unsigned z=(c-1)%7,k=z/2,j=z%2;
+        if(k>=3)continue;
+        U other=msgIndex(k,1-j)*(c>7?4:1);
+        for(unsigned gap=w;gap<=32&&i+gap+w<=4096;gap+=w) {
+            U n=w==2?name16(b+i+gap):name32(b+i+gap);
+            if(n!=other)continue;
+            ++d.pairTotal;
+            if(d.pairSaved[region]<96){++d.pairSaved[region];d.pairs.push_back({p+i,p+i+gap,v,n,w,k});}
+        }
+    }
+}
+static void msgCollect(NameReader &r,MsgReport &d,bool runtime) {
+    d=MsgReport{};
+    if(!msgGuard(r))return;
+    d.guard=true;
+    const TextRange ranges[]={{CODE_MIN,CODE_END}, {0x08100000,0x08230000},{0x08400000,0x08600000}};
+    std::vector<uint8_t> page(4096);
+    unsigned count=runtime?3:1;
+    for(unsigned j=0;j<count;++j)for(U p=ranges[j].start;p<ranges[j].end;p+=4096) {
+        if(!r.read(p,page.data(),4096)){++d.unread;continue;}
+        ++d.pages;
+        for(unsigned i=0;i<4096;i+=2) {
+            U v=name16(page.data()+i);unsigned c=msgClass(v);
+            if(c) {
+                ++d.num16[c];
+                if(d.numSaved[j][c]<24){++d.numSaved[j][c];d.numbers.push_back({p+i,v,2,c});}
+            }
+            if(i&3)continue;
+            v=name32(page.data()+i);c=msgClass(v);
+            if(c) {
+                ++d.num32[c];
+                // Separate cap for wide values so they are not hidden by halfwords.
+                if(d.wideSaved[j][c]<24){++d.wideSaved[j][c];d.numbers.push_back({p+i,v,4,c});}
+            }
+            unsigned k=msgPtr(v);
+            if(k) {
+                ++d.ptrTotal;
+                if(d.ptrSaved[j][k]<64){++d.ptrSaved[j][k];d.pointers.push_back({p+i,v,4,k});}
+            }
+        }
+        msgScanPairs(d,p,page.data(),2,j);msgScanPairs(d,p,page.data(),4,j);
+        if(j==0&&p<0x003F7000)msgScanCode(r,d,p,page.data());
+    }
+    // Second pass: reference an address containing a base/slot pointer,
+    // not the text itself. Search only checked pages in same known ranges.
+    std::vector<MsgRaw> targets;
+    for(const auto &h:d.pointers)if(h.cls<=3)targets.push_back(h);
+    std::sort(targets.begin(),targets.end(),[](const MsgRaw&a,const MsgRaw&b){return a.addr<b.addr;});
+    if(targets.empty())return;
+    std::vector<unsigned> saved(targets.size(),0);
+    for(unsigned j=0;j<count;++j)for(U p=ranges[j].start;p<ranges[j].end;p+=4096) {
+        if(!r.read(p,page.data(),4096)){++d.chainUnread;continue;}
+        ++d.chainPages;
+        for(unsigned i=0;i<4096;i+=4) {
+            U v=name32(page.data()+i);
+            if(v<targets.front().addr||v>targets.back().addr||v==p+i)continue;
+            auto t=std::lower_bound(targets.begin(),targets.end(),v,[](const MsgRaw&a,U b){return a.addr<b;});
+            if(t==targets.end()||t->addr!=v)continue;
+            ++d.chainTotal;
+            unsigned q=unsigned(t-targets.begin());
+            if(saved[q]<16&&d.chains.size()<256){++saved[q];d.chains.push_back({p+i,v,t->value});}
+        }
+    }
+}
+
 struct NameHit { U address; uint16_t next; bool hasNext; };
 struct NameResults {
     std::vector<NameHit> hits[NAME_KEYS];
@@ -2642,6 +2800,89 @@ void tacticCodeExport(MenuEntry*) {
     } else MessageBox("TXT保存失敗。途中ファイルが残る場合があります。")();
 }
 
+// v0.3.0. Dispatch only to the existing bounded, permission-checked readers.
+class MessageTableReader final: public ship::NameReader {
+public:
+    bool read(U a,void *out,U n)override {
+        if(ship::codeAllowed(a,n))return codeMemory.read(a,out,n);
+        if(ship::tacticTextAllowed(a,n))return tacticTextMemory.read(a,out,n);
+        return false;
+    }
+};
+static MessageTableReader messageMemory;
+static std::string messageContext(U a) {
+    U aligned=a&~U(3);std::string out;
+    for(unsigned i=0;i<12;++i) {
+        U p=aligned-16+i*4,v;
+        if(i)out+=" ";
+        out+=ship::nativeWord(messageMemory,p,v)?hex8(v):"????????";
+    }
+    return out;
+}
+static std::string messageCodeKind(unsigned kind) {
+    switch(kind) {
+        case 0:return "ARM_LITERAL";
+        case 1:return "ARM_IMMEDIATE";
+        case 2:return "ARM_IMMEDIATE_PAIR";
+        case 3:return "ARM_ADR";
+        default:return "THUMB_LITERAL";
+    }
+}
+static std::string messageReportText(const ship::MsgReport &d,bool runtime) {
+    std::string out="Slime MoriMori 3 JP v0.3.0 - candidate global message IDs\nTITLE=000400000005C300\nMODE=";
+    out+=(runtime?"STATIC_AND_RAM":"STATIC_ONLY");
+    out+="\nBASE_CANDIDATE=004C07F8 GUARD_OK=1 (not confirmed engine base)\n";
+    out+="ID=0A 0A59 0A62\nID=0D 0A60 0A5B\nID=36 0A5D 0A5C\nNONE=0A54\n";
+    out+="READ_PAGES="+std::to_string(d.pages)+" SKIPPED="+std::to_string(d.unread)+
+        " CHAIN_PAGES="+std::to_string(d.chainPages)+" CHAIN_SKIPPED="+std::to_string(d.chainUnread)+"\n";
+    out+="POINTER_TOTAL="+std::to_string(d.ptrTotal)+" POINTER_SAVED="+std::to_string(d.pointers.size())+
+        " CHAIN_TOTAL="+std::to_string(d.chainTotal)+" CHAIN_SAVED="+std::to_string(d.chains.size())+"\n";
+    out+="CODE_TOTAL="+std::to_string(d.codeTotal)+" CODE_SAVED="+std::to_string(d.code.size())+
+        " PAIR_TOTAL="+std::to_string(d.pairTotal)+" PAIR_SAVED="+std::to_string(d.pairs.size())+"\n";
+    out+="CODE candidates use unverified ARM/Thumb interpretations of readable static pages below 003F7000.\n";
+    out+="NUMBER_COUNTS: class value width16 width32 (class 1..7 index; 8..14 byte offset)\n";
+    for(unsigned i=1;i<=14;++i)out+=std::to_string(i)+" "+hex8(ship::msgNumber(i))+" "+std::to_string(d.num16[i])+" "+std::to_string(d.num32[i])+"\n";
+    out+="\nPOINTERS: address target class (1 base, 2 near base, 3 slot, 4 text) context from aligned address-16\n";
+    for(const auto &h:d.pointers)out+=hex8(h.addr)+" -> "+hex8(h.value)+" class="+std::to_string(h.cls)+" "+messageContext(h.addr)+"\n";
+    out+="\nCHAINS: address -> pointer location -> target (two levels, not verified runtime use)\n";
+    for(const auto &h:d.chains)out+=hex8(h.addr)+" -> "+hex8(h.via)+" -> "+hex8(h.target)+" "+messageContext(h.addr)+"\n";
+    out+="\nCODE: address kind value class instruction instruction2 literal context\n";
+    for(const auto &h:d.code)out+=hex8(h.addr)+" "+messageCodeKind(h.kind)+" "+hex8(h.value)+
+        (h.pointer?" PTR":" NUM")+std::to_string(h.cls)+" "+hex8(h.op)+" "+hex8(h.op2)+" "+hex8(h.literal)+" "+messageContext(h.addr)+"\n";
+    out+="\nPAIRS: same character's two candidate values within 32 bytes (not verified assignment)\n";
+    for(const auto &h:d.pairs)out+=crewHex(ship::pairIds[h.character])+" "+hex8(h.a)+","+hex8(h.b)+
+        " width="+std::to_string(h.width)+" "+hex8(h.va)+","+hex8(h.vb)+" "+messageContext(h.a)+"\n";
+    out+="\nNUMBER_SAMPLES: limited per region/value/width; isolated matches are weak evidence\n";
+    for(const auto &h:d.numbers)out+=hex8(h.addr)+" "+hex8(h.value)+" width="+std::to_string(h.width)+" class="+std::to_string(h.cls)+"\n";
+    return out;
+}
+void messageTableExport(MenuEntry*) {
+    if(!nameDiagnosticReady(false))return;
+    Keyboard kb("共通文字列番号の調査",std::vector<std::string>{
+        "固定データのみ","固定＋戦闘RAM（船バトル中・推奨）"});
+    int mode=kb.Open();if(mode<0||mode>1)return;
+    if(!MessageBox("文字列番号候補・参照元・間接ポインタを調査します。\n数十秒以上かかる場合があります。\nゲームデータは変更しません。",DialogType::DialogYesNo)())return;
+    if(!nameDiagnosticReady(false))return;
+    std::string filename,path;
+    for(unsigned i=0;i<100;++i) {
+        char n[32];std::snprintf(n,sizeof(n),"tactic_message_%02u.txt",i);
+        filename=n;path="/luma/plugins/000400000005C300/"+filename;
+        int exists=File::Exists(path);
+        if(exists==0)break;
+        if(exists!=1){MessageBox("SDフォルダを確認できません。")();return;}
+        path.clear();
+    }
+    if(path.empty()){MessageBox("出力先が満杯です。")();return;}
+    ship::MsgReport report;
+    ship::msgCollect(messageMemory,report,mode==1);
+    if(!report.guard){MessageBox("固定テーブル開始候補が実機確認値と一致しません。診断中止。")();return;}
+    if(tableSave(path,messageReportText(report,mode==1))) {
+        MessageBox msg("TXT保存成功\n"+filename+"\n命令 "+std::to_string(report.codeTotal)+
+            " / ポインタ "+std::to_string(report.ptrTotal)+"\n間接 "+std::to_string(report.chainTotal)+
+            " / ペア "+std::to_string(report.pairTotal)+"\n未読 "+std::to_string(report.unread+report.chainUnread));msg();
+    } else MessageBox("TXT保存失敗。途中のファイルが残る場合があります。")();
+}
+
 static std::string hex16(uint16_t v) {
     char buf[8]; std::snprintf(buf,sizeof(buf),"%04X",unsigned(v)); return std::string(buf);
 }
@@ -2756,7 +2997,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,2,9,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,3,0,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -2820,6 +3061,7 @@ int main(void) {
     *ability += new MenuEntry("作戦テーブル診断・TXT保存（読取のみ）",nullptr,tacticTableExport);
     *ability += new MenuEntry("3キャラ作戦ペア検索・TXT保存（読取のみ）",nullptr,tacticPairExport);
     *ability += new MenuEntry("作戦コード参照検索・TXT保存（読取のみ）",nullptr,tacticCodeExport);
+    *ability += new MenuEntry("共通文字列番号・参照検索（読取のみ）",nullptr,messageTableExport);
     *crew += ability;
     MenuFolder *names=new MenuFolder("名前データ診断（読取のみ）");
     *names += new MenuEntry("3人の表示名を診断",nullptr,diagnoseNames);
