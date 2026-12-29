@@ -3760,6 +3760,44 @@ static void specialRamWindow(std::string &out,U start,U size,unsigned &unread) {
         if((a-start)%16==12||a+4==start+size)out+="\n";
     }
 }
+// The literal at 00150C3C selects this HP manager; 004D5BA8 is
+// referenced by 0027DA30. Read only this fixed, small static range.
+static bool specialGlobalWord(U a,U &v) {
+    if(!Process::IsPaused()||(a&3)||a<0x004D5B90||a>0x004D5C24)return false;
+    MemInfo info;PageInfo page;
+    if(R_FAILED(svcQueryMemory(&info,&page,a)))return false;
+    if(!(static_cast<U>(info.perm)&MEMPERM_READ)||a<info.base_addr||
+       uint64_t(a)+4>uint64_t(info.base_addr)+info.size)return false;
+    std::memcpy(&v,reinterpret_cast<const void*>(uintptr_t(a)),4);
+    return true;
+}
+static void specialGlobals(std::string &out,unsigned &unread,bool paired) {
+    out+="\nFIXED_GLOBALS\n";
+    for(U a=0x004D5B90;a<=0x004D5C24;a+=4){
+        U v=0;bool ok=specialGlobalWord(a,v);if(!ok)++unread;
+        out+=hex8(a)+": "+(ok?hex8(v):std::string("????????"))+"\n";
+    }
+    if(!paired)return;
+    U root=0;
+    if(specialGlobalWord(0x004D5BCC,root)&&!(root&3)&&
+       root>=0x08100000&&root<=0x085FFFE0){
+        out+="HP_MANAGER_ROOT="+hex8(root)+"\n";
+        specialRamWindow(out,root,0x20,unread);
+        for(U off:{4u,8u}){
+            U side=0;
+            if(memory.read(root+off,side)&&!(side&3)&&
+               side>=0x08100000&&side<=0x085FFEC0){
+                out+="HP_MANAGER_SIDE="+hex8(off)+" -> "+hex8(side)+"\n";
+                specialRamWindow(out,side,0x140,unread);
+            }
+        }
+    }
+    if(specialGlobalWord(0x004D5BA8,root)&&!(root&3)&&
+       root>=0x08100000&&root<=0x085FFF80){
+        out+="SPECIAL_HELPER_ROOT="+hex8(root)+"\n";
+        specialRamWindow(out,root,0x80,unread);
+    }
+}
 static bool specialBattlePair() {
     U a=0,b=0;
     return memory.read(ship::SHIP_PLAYER,a)&&ship::shipClass(a)&&
@@ -3771,18 +3809,18 @@ static bool specialBattlePair() {
 }
 void specialAbilityExport(MenuEntry*) {
     if(!nameDiagnosticReady(false))return;
-    if(!MessageBox("特殊能力の固定関数と戦闘データをTXT保存します。\n通常の船バトルでも実行できます。\nゲームデータへの書き込みなし。",DialogType::DialogYesNo)())return;
+    if(!MessageBox("自動装填・反撃の追加調査TXTを保存します。\n通常の船バトル中（双方生存推奨）に実行。\nゲームデータへの書き込みなし。",DialogType::DialogYesNo)())return;
     if(!nameDiagnosticReady(false))return;
     if(!specialCodeGuard()){MessageBox("確認済み命令と不一致。診断中止。")();return;}
     std::string path,filename;
     for(unsigned i=0;i<100;++i){
-        char n[40];std::snprintf(n,sizeof(n),"ship_special_%02u.txt",i);
+        char n[40];std::snprintf(n,sizeof(n),"ship_special2_%02u.txt",i);
         filename=n;path="/luma/plugins/000400000005C300/"+filename;
         int e=File::Exists(path);if(e==0)break;
         if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.4.2 - special ship analysis, read only\nTITLE=000400000005C300\nGUARD_OK=1\n";
+    std::string out="Slime MoriMori 3 JP v0.4.3 - special ship analysis, read only\nTITLE=000400000005C300\nGUARD_OK=1\n";
     out+="Known normal table=00419C1C special=004239E8; normal update=00150838; special update=0018B4B0; calls=0018B398,0018B4DC.\n";
     out+="WARNING: special +110 and +120 exceed ordinary player object stride FC. Do not swap vtables or execute enemy methods on player.\n";
     unsigned unread=0;
@@ -3791,21 +3829,41 @@ void specialAbilityExport(MenuEntry*) {
     specialCodeWindow(out,0x00150000,0x1000,unread);
     specialCodeWindow(out,0x0018B000,0x1000,unread);
     specialCodeWindow(out,0x0018C000,0x1000,unread);
-    // Direct ARM BL destinations in the two specific special routines only.
-    // Candidates, not a full disassembly; bounded to known executable address range.
-    std::vector<U> targets;
-    for(U a=0x0018B398;a<0x0018B920;a+=4){
+    // v0.4.3: bounded code windows for the two ability paths,
+    // normal HP synchronization, enemy setup, and candidate downstream calls.
+    // Data only: never execute functions or patch vtables.
+    const U extra[][2]={
+        {0x0018A000,0x1000}, // earlier enemy initialization and callbacks
+        {0x0014F000,0x1000}, // ordinary common ship callbacks
+        {0x0016F800,0x800},  // callbacks shared by ordinary/special class
+        {0x0027D000,0x1000}, // special helpers and the candidate receiving 50
+        {0x001B4400,0x800},  // downstream call from 0027DA30
+        {0x0033FD00,0x400},  // second downstream call from 0027DA30
+        {0x001CE000,0x800},  // tail-call from 0029C1C4
+        {0x0029BD00,0x600},  // countdown/random candidates
+        {0x0029C100,0x400},
+        {0x0029F900,0x400},
+        {0x002A3F00,0x1100}, // shared effects, animation, and action helpers
+        {0x002C0900,0x400},  // ordinary HP update helper
+        {0x002C1600,0x400},  // special constructor helper
+        {0x002C2000,0x400}
+    };
+    for(unsigned i=0;i<sizeof(extra)/sizeof(extra[0]);++i)
+        specialCodeWindow(out,extra[i][0],extra[i][1],unread);
+    // Enumerate calls in known routines, excluding the inline literal pool.
+    const U paths[][2]={{0x0018B398,0x0018B48C},{0x0018B4B0,0x0018B920},
+        {0x0018B95C,0x0018BBB8},{0x0018BBCC,0x0018BC20}};
+    for(const auto &r:paths)for(U a=r[0];a<r[1];a+=4){
         U op=0;if(!ship::nativeWord(codeMemory,a,op))continue;
         if((op&0x0F000000)!=0x0B000000||(op>>28)==15)continue;
         int64_t off=op&0xFFFFFF;if(off&0x800000)off-=0x1000000;
         int64_t dest=int64_t(a)+8+off*4;
         if(dest<0x00100000||dest>0x003F6F00)continue;
-        U t=U(dest);out+="BL_CANDIDATE "+hex8(a)+" -> "+hex8(t)+"\n";
-        if(targets.size()<64&&std::find(targets.begin(),targets.end(),t)==targets.end())targets.push_back(t);
+        out+="BL_CANDIDATE "+hex8(a)+" -> "+hex8(U(dest))+"\n";
     }
-    for(U t:targets)specialCodeWindow(out,t,0x100,unread);
     bool paired=specialBattlePair();
     out+="\nBATTLE_PAIR_OK="+std::to_string(paired)+"\n";
+    specialGlobals(out,unread,paired);
     specialRamWindow(out,0x0817E330,0x50,unread);
     specialRamWindow(out,0x0817F258,0x98,unread);
     if(paired){
@@ -3936,7 +3994,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,4,2,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,4,3,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -3955,7 +4013,7 @@ int main(void) {
     *enemyShip += new MenuEntry("現在の船体・装備ID",nullptr,shipPartStatus);
     *enemyShip += new MenuEntry("敵専用船に変更（港のみ）",nullptr,shipPartApply);
     *enemyShip += new MenuEntry("元の船に戻す（今回の起動中）",nullptr,shipPartRestore);
-    *enemyShip += new MenuEntry("特殊能力の調査TXT保存（読取のみ）",nullptr,specialAbilityExport);
+    *enemyShip += new MenuEntry("自動装填・反撃の追加調査TXT（読取のみ）",nullptr,specialAbilityExport);
     *enemyShip += new MenuEntry("敵船・味方船データをTXT保存",nullptr,shipSurveyExport);
     *m += enemyShip;
     MenuFolder *crew=new MenuFolder("仲間ID変更（試作）");
