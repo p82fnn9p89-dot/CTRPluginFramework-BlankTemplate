@@ -1550,7 +1550,8 @@ static void lookupCollect(NameReader &r,LookupReport &d,bool runtime) {
             if(depth&&p>=0x003F7000)continue;
             if(!r.read(p,buf.data(),4096)){++d.unread[depth];continue;}++d.pages[depth];
             for(unsigned i=0;i<4096;i+=4) {
-                U a=p+i,op=name32(buf.data()+i),v,k,lit;
+                U a=p+i,op=name32(buf.data()+i),v,lit;
+                unsigned k;
                 if(!depth&&op==LOOKUP_ENTRY) {
                     ++d.ptrTotal;if(d.pointers.size()<128)d.pointers.push_back({a,op,0,0,0,5,depth});
                 }
@@ -3215,7 +3216,7 @@ static std::string lookupWideContext(U a) {
     return out;
 }
 static std::string lookupReportText(const ship::LookupReport &d,bool runtime) {
-    std::string out="Slime MoriMori 3 JP v0.3.2 - leaf function callers\nTITLE=000400000005C300\nMODE=";
+    std::string out="Slime MoriMori 3 JP v0.3.3 - leaf function callers (type fix)\nTITLE=000400000005C300\nMODE=";
     out+=runtime?"STATIC_AND_RAM":"STATIC_ONLY";
     out+="\nGUARD_OK=1 LOOKUP_ENTRY=002B21F0 DESCRIPTOR=004C4778\n";
     for(unsigned i=0;i<2;++i)out+="DEPTH="+std::to_string(i+1)+" PAGES="+std::to_string(d.pages[i])+
@@ -3375,7 +3376,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,3,2,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,3,3,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
