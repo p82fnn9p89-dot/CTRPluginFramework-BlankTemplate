@@ -1681,6 +1681,57 @@ static void localCompare(NameReader &r,const LocalReport &before,LocalReport &cu
     }
 }
 
+// v0.4.2: verified four byte equipment switch; manual, session-only undo.
+// Do not change runtime class tables or call enemy methods on the smaller player object.
+constexpr U SHIP_PARTS=0x0817E330, SPECIAL_PARTS=0x12121212;
+constexpr U SHIP_PLAYER=0x08215DBC, SHIP_ENEMY=0x08215EB8;
+constexpr U SHIP_NORMAL_TABLE=0x00419C1C, SHIP_SPECIAL_TABLE=0x004239E8;
+static bool shipClass(U v) { return v==SHIP_NORMAL_TABLE||v==SHIP_SPECIAL_TABLE; }
+static bool shipRuntimePresent(Memory &m) {
+    U a=0,b=0;
+    // Conservative: refuse even if the battle object is stale.
+    return signature(m)||
+        (m.read(SHIP_PLAYER,a)&&shipClass(a)&&eq(m,SHIP_PLAYER+0x50,SHIP_ENEMY))||
+        (m.read(SHIP_ENEMY,b)&&shipClass(b)&&eq(m,SHIP_ENEMY+0x50,SHIP_PLAYER));
+}
+static bool shipPartsValid(U x) {
+    // Observed normal and special equipment IDs, no arbitrary IDs.
+    for(unsigned i=0;i<4;++i) if(((x>>(8*i))&0xFF)>0x2A)return false;
+    return true;
+}
+static bool shipPartsRead(Memory &m,U &parts) {
+    Crew c{};
+    return !shipRuntimePresent(m)&&crewRead(m,c)&&m.read(SHIP_PARTS,parts)&&shipPartsValid(parts);
+}
+struct ShipPartsJournal {
+    U original=0;
+    bool active=false,fault=false;
+    // 0 success, 1 refused, 2 uncertain write: stop for this session.
+    unsigned change(Memory &m,U expected,U value) {
+        U now=0;
+        if(fault||!shipPartsValid(value)||!shipPartsRead(m,now)||now!=expected||
+           !m.writable(SHIP_PARTS))return 1;
+        if(now==value)return 0;
+        bool wrote=m.write(SHIP_PARTS,value);
+        if(shipPartsRead(m,now)&&now==value&&wrote)return 0;
+        if(shipPartsRead(m,now)&&now==expected)return 1;
+        // Unknown result: no further write, no repeat, no speculative rollback.
+        fault=true;return 2;
+    }
+    unsigned apply(Memory &m,U expected) {
+        if(active||expected==SPECIAL_PARTS)return 1;
+        unsigned r=change(m,expected,SPECIAL_PARTS);
+        if(!r){original=expected;active=true;}
+        return r;
+    }
+    unsigned restore(Memory &m) {
+        if(!active)return 1;
+        unsigned r=change(m,SPECIAL_PARTS,original);
+        if(!r)active=false;
+        return r;
+    }
+};
+
 // v0.4.0: paired ship records and read-only pointer discovery.
 // The known stat structures are anchors, not confirmed model/layout IDs.
 struct ShipWord {U addr,value;bool ok;};
@@ -1689,7 +1740,8 @@ struct ShipMatch {U addr;unsigned side,kind,score;};
 struct ShipLink {U addr,target;unsigned kind,side;};
 struct ShipSeed {U addr;unsigned side,kind;};
 struct ShipSurvey {
-    bool guard=false;
+    bool guard=false,validSide[2]{},ownerValid=false;
+    unsigned failMask=0; U mirror[2]{};
     U max[2]{},cur[2]{},atk[2]{},spd[2]{},owner=0;
     U crew[2][4]{};
     unsigned pages=0,unread=0,refPages=0,refUnread=0,matchTotal[2][3]{},linkTotal=0;
@@ -1701,22 +1753,25 @@ struct ShipSurvey {
 static bool shipSurveyGuard(NameReader &r,ShipSurvey &d) {
     const U a[]={0x08215DE8,0x08215DFC,0x08215E00,0x08215E1C};
     const U v[]={0x08151190,0x3F800000,0x3F000000,0xFFFFFFFF};
-    for(unsigned i=0;i<4;++i){U x;if(!nativeWord(r,a[i],x)||x!=v[i])return false;}
+    for(unsigned i=0;i<4;++i){U x=0;if(!nativeWord(r,a[i],x)||x!=v[i])d.failMask|=1u<<i;}
     for(unsigned k=0;k<2;++k) {
-        U base=MAX+k*0xFC,mirror;
-        if(!nativeWord(r,base,d.max[k])||!nativeWord(r,base+4,d.atk[k])||
-           !nativeWord(r,base+8,d.spd[k])||!nativeWord(r,CUR+k*0xFC,d.cur[k])||
-           !nativeWord(r,MIR+k*0xFC,mirror)||mirror!=d.cur[k]||!d.max[k]||
-           d.max[k]>INT_MAX||!d.cur[k]||d.cur[k]>d.max[k])return false;
-        // Enemy attack/speed offsets are hypotheses at the same relative positions.
-        // Do not reject a usable battle just because those raw words are not floats.
-        if(k==0&&(!plausibleFloat(d.atk[k])||!plausibleFloat(d.spd[k])))return false;
+        U base=MAX+k*0xFC,mirror=0;
+        bool mh=nativeWord(r,base,d.max[k]),at=nativeWord(r,base+4,d.atk[k]),
+             sp=nativeWord(r,base+8,d.spd[k]),ch=nativeWord(r,CUR+k*0xFC,d.cur[k]),
+             mi=nativeWord(r,MIR+k*0xFC,mirror);
+        d.mirror[k]=mirror;
+        d.validSide[k]=mh&&ch&&mi&&mirror==d.cur[k]&&d.max[k]>0&&d.max[k]<=INT_MAX&&d.cur[k]>0&&d.cur[k]<=d.max[k];
+        if(!d.validSide[k])d.failMask|=1u<<(4+k);
+        if(!at||!sp||(k==0&&(!plausibleFloat(d.atk[k])||!plausibleFloat(d.spd[k]))))d.failMask|=1u<<(6+k);
         for(unsigned j=0;j<(k?4u:3u);++j) {
-            if(!nativeWord(r,0x0817F25C+k*0x48+j*4,d.crew[k][j])||d.crew[k][j]>0xFF)return false;
-            if(!k){U x;if(!nativeWord(r,CREW_BASE+j*4,x)||x!=d.crew[k][j])return false;}
+            bool ok=nativeWord(r,0x0817F25C+k*0x48+j*4,d.crew[k][j])&&d.crew[k][j]<=0xFF;
+            if(!k){U x=0;ok=nativeWord(r,CREW_BASE+j*4,x)&&x==d.crew[k][j]&&ok;}
+            if(!ok)d.failMask|=1u<<(8+k);
         }
     }
-    return nativeWord(r,PTR,d.owner)&&d.owner>=0x08400024&&d.owner<0x08600000&&!(d.owner&3);
+    d.ownerValid=nativeWord(r,PTR,d.owner)&&d.owner>=0x08400024&&d.owner<0x08600000&&!(d.owner&3);
+    if(!d.ownerValid)d.failMask|=1u<<10;
+    return d.failMask==0;
 }
 static bool shipSurveyPtr(U v) {
     return !(v&3)&&(codeAllowed(v,4)||tacticTextAllowed(v,4));
@@ -1754,6 +1809,7 @@ static void shipSurveyFind(ShipSurvey &d,U addr,const uint8_t *b,unsigned n) {
     if(n<8)return;
     U x=name32(b),y=name32(b+4);
     for(unsigned k=0;k<2;++k) {
+        if(!d.validSide[k])continue;
         bool stats=plausibleFloat(d.atk[k])&&plausibleFloat(d.spd[k]);
         // (HP now,max) with known heap header layout. Score signatures separately.
         if(x==d.cur[k]&&y==d.max[k]) {
@@ -1772,13 +1828,17 @@ static void shipSurveyFind(ShipSurvey &d,U addr,const uint8_t *b,unsigned n) {
     }
 }
 static void shipSurveyCollect(NameReader &r,ShipSurvey &d) {
-    d=ShipSurvey{};if(!shipSurveyGuard(r,d))return;d.guard=true;
+    d=ShipSurvey{};d.guard=shipSurveyGuard(r,d);
+    // Always take fixed windows, even when original layout guard does not match.
+    // In partial mode, no metadata pointer following; scan only independently mirrored HP sides.
     // Capture narrow records for equipment IDs, battle descriptors, and linked HP records.
     shipSurveyWindow(r,d,0x0817E300,0x100,0,false,0);
-    shipSurveyWindow(r,d,0x0817F240,0xC0,1,true,2);
-    shipSurveyWindow(r,d,0x08215DC0,0x240,2,true,2);
-    shipSurveyWindow(r,d,PTR-0x20,0x80,3,true,0);
-    shipSurveyWindow(r,d,d.owner-0x24,0x100,4,true,0);
+    shipSurveyWindow(r,d,0x0817F240,0xC0,1,d.guard,2);
+    shipSurveyWindow(r,d,0x08215DC0,0x240,2,d.guard,2);
+    shipSurveyWindow(r,d,PTR-0x20,0x80,3,d.guard,0);
+    if(d.guard&&d.ownerValid)shipSurveyWindow(r,d,d.owner-0x24,0x100,4,true,0);
+    if(!d.validSide[0]&&!d.validSide[1])return;
+    if(d.guard) {
     for(unsigned k=0;k<2;++k) {
         U a=MAX+k*0xFC;
         shipSurveySeed(d,a-4,k,0);shipSurveySeed(d,a,k,0);
@@ -1786,6 +1846,7 @@ static void shipSurveyCollect(NameReader &r,ShipSurvey &d) {
         shipSurveySeed(d,0x0817F25C+k*0x48,k,0);
     }
     shipSurveySeed(d,d.owner,0,0);shipSurveySeed(d,d.owner-0x24,0,0);
+    }
     const TextRange ranges[]={{0x08100000,0x08230000},{0x08400000,0x08600000}};
     std::vector<uint8_t> buf(4096);
     for(const auto &rg:ranges)for(U p=rg.start;p<rg.end;p+=4096) {
@@ -1803,10 +1864,12 @@ static void shipSurveyCollect(NameReader &r,ShipSurvey &d) {
     unsigned saved[2]{};
     for(const auto &h:d.matches)if(h.score>=8&&saved[h.side]<12) {
         ++saved[h.side];
-        shipSurveyWindow(r,d,h.addr-0x20,0xC0,5,true,h.side);
+        shipSurveyWindow(r,d,h.addr-0x20,0xC0,5,d.guard,h.side);
+        if(!d.guard)continue;
         shipSurveySeed(d,h.addr,h.side,1);
         if(h.kind==0){shipSurveySeed(d,h.addr+0x24,h.side,1);}
     }
+    if(!d.guard)return;
     // Bounded first-level pointed-to metadata, no recursive pointer chasing.
     unsigned linked=0;
     for(const auto &s:d.seeds)if(s.kind==2&&linked<48&&shipSurveyRam(s.addr)) {
@@ -3568,11 +3631,15 @@ void localCapture(MenuEntry*){localExport(false);}
 void localAfter(MenuEntry*){localExport(true);}
 
 static std::string shipSurveyReport(const ship::ShipSurvey &d) {
-    std::string out="Slime MoriMori 3 JP v0.4.0 - enemy ship read-only survey\nTITLE=000400000005C300\nGUARD_OK=1\n";
+    std::string out="Slime MoriMori 3 JP v0.4.1 - enemy ship read-only survey\nTITLE=000400000005C300\n";
+    out+="GUARD_OK="+std::to_string(d.guard)+" FAIL_MASK="+hex8(d.failMask)+
+        " PLAYER_HP_OK="+std::to_string(d.validSide[0])+" ENEMY_HP_OK="+std::to_string(d.validSide[1])+
+        " OWNER_OK="+std::to_string(d.ownerValid)+"\n";
+    out+="FAIL_MASK bits:0..3 signature,4 player HP/mirror,5 enemy HP/mirror,6 player stats,7 enemy stats read,8 player crew,9 enemy crew,10 owner pointer.\n";
     out+="OWNER_PTR="+hex8(d.owner)+"\n";
     for(unsigned k=0;k<2;++k) {
         out+=k?"ENEMY ":"PLAYER ";
-        out+="MAX="+std::to_string(d.max[k])+" CUR="+std::to_string(d.cur[k])+" ATK_RAW="+hex8(d.atk[k])+" SPD_RAW="+hex8(d.spd[k])+" CREW=";
+        out+="MAX="+std::to_string(d.max[k])+" CUR="+std::to_string(d.cur[k])+" MIRROR="+std::to_string(d.mirror[k])+" ATK_RAW="+hex8(d.atk[k])+" SPD_RAW="+hex8(d.spd[k])+" CREW=";
         for(unsigned j=0;j<(k?4u:3u);++j)out+=crewHex(d.crew[k][j])+" ";
         out+="\n";
     }
@@ -3610,11 +3677,149 @@ void shipSurveyExport(MenuEntry*) {
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
     ship::ShipSurvey d;ship::shipSurveyCollect(messageMemory,d);
-    if(!d.guard){MessageBox("戦闘データを確認できません。\n船バトル中に、HP設定の自動反映を停止して実行してください。")();return;}
+
     if(!tableSave(path,shipSurveyReport(d))){MessageBox("TXT保存失敗。途中ファイルが残る場合があります。")();return;}
-    MessageBox msg("TXT保存成功\n"+filename+"\n味方最大HP "+std::to_string(d.max[0])+
+    MessageBox msg(std::string(d.guard?"TXT保存成功":"TXT保存成功（一部未確認）")+"\n"+filename+"\n味方最大HP "+std::to_string(d.max[0])+
         " / 敵最大HP "+std::to_string(d.max[1])+"\n候補 "+std::to_string(d.matches.size())+
         " / 参照 "+std::to_string(d.linkTotal)+"\n未読 "+std::to_string(d.unread+d.refUnread));msg();
+}
+
+// v0.4.2 -- ship switching and focused read-only special behaviour report.
+static ship::ShipPartsJournal shipPartJournal;
+static std::string shipPartString(U parts) {
+    std::string s;
+    for(unsigned i=0;i<4;++i){if(i)s+=" ";s+=crewHex((parts>>(8*i))&0xFF);}
+    return s;
+}
+static bool shipPartReady(U &parts) {
+    if(!nameDiagnosticReady(false))return false;
+    if(shipPartJournal.fault){MessageBox("船体変更を停止しました。\nセーブせず再起動してください。")();return false;}
+    if(!ship::shipPartsRead(memory,parts)){
+        MessageBox("装備データ不一致／戦闘データ残存。\n港の装備画面で実行してください。\n再起動が必要な場合があります。変更なし。")();return false;
+    }
+    return true;
+}
+void shipPartStatus(MenuEntry*) {
+    U now=0;
+    if(!nameDiagnosticReady(false))return;
+    if(!memory.read(ship::SHIP_PARTS,now)){MessageBox("装備IDを読み取れません。")();return;}
+    std::string s="船体・マスト・船首・かざり\n"+shipPartString(now);
+    s+=now==ship::SPECIAL_PARTS?"\n敵専用船ID":"\n通常／混合ID";
+    s+=shipPartJournal.active?"\n今回の変更前："+shipPartString(shipPartJournal.original):"\n今回の復元記録なし";
+    if(shipPartJournal.fault)s+="\n変更停止中";
+    MessageBox box(s); box();
+}
+void shipPartApply(MenuEntry*) {
+    U before=0;
+    if(!shipPartReady(before))return;
+    if(before==ship::SPECIAL_PARTS){MessageBox("すでに敵専用船です。")();return;}
+    if(shipPartJournal.active){MessageBox("先に今回の変更を戻してください。")();return;}
+    if(!MessageBox("港の装備画面にいますか？\n"+shipPartString(before)+" → 12 12 12 12\n外見・船内のみ。特殊能力は未実装。\nまだセーブしないでください。",DialogType::DialogYesNo)())return;
+    U now=0;if(!shipPartReady(now)||now!=before)return;
+    unsigned r=shipPartJournal.apply(memory,before);
+    if(r==0)MessageBox("敵専用船IDに変更しました。\n装備画面を開き直してください。\nセーブせず動作確認してください。")();
+    else if(r==1)MessageBox("変更中止。書き換えは確認されませんでした。")();
+    else MessageBox("書き込み結果不明。\nセーブせずゲームを再起動してください。")();
+}
+void shipPartRestore(MenuEntry*) {
+    U now=0;if(!shipPartReady(now))return;
+    if(!shipPartJournal.active){MessageBox("今回の起動中の復元記録がありません。")();return;}
+    if(now!=ship::SPECIAL_PARTS){MessageBox("現在のIDが変更後の値と違います。\n上書きしません。")();return;}
+    if(!MessageBox("港の装備画面でのみ実行してください。\n"+shipPartString(now)+" → "+shipPartString(shipPartJournal.original)+"\n元に戻しますか？",DialogType::DialogYesNo)())return;
+    if(!shipPartReady(now)||now!=ship::SPECIAL_PARTS)return;
+    unsigned r=shipPartJournal.restore(memory);
+    if(r==0)MessageBox("変更前の装備IDに戻しました。\n装備画面を開き直してください。")();
+    else if(r==1)MessageBox("復元中止。")();
+    else MessageBox("復元結果不明。\nセーブせず再起動してください。")();
+}
+static bool specialCodeGuard() {
+    U v=0;
+    return ship::nativeWord(codeMemory,0x00419C30,v)&&v==0x00150838&&
+      ship::nativeWord(codeMemory,0x004239FC,v)&&v==0x0018B4B0&&
+      ship::nativeWord(codeMemory,0x0018B4B0,v)&&v==0xE92D4010&&
+      ship::nativeWord(codeMemory,0x0018B4B8,v)&&v==0xEBFF14DE&&
+      ship::nativeWord(codeMemory,0x0018B4D4,v)&&v==0xE5840110;
+}
+static void specialCodeWindow(std::string &out,U start,U size,unsigned &unread) {
+    out+="\nCODE BASE="+hex8(start)+" SIZE="+hex8(size)+" (little endian ARM words)\n";
+    for(U a=start;a<start+size;a+=4) {
+        U v=0;bool ok=ship::nativeWord(codeMemory,a,v);
+        if(!ok)++unread;
+        if((a-start)%16==0)out+=hex8(a)+":";
+        out+=" "+(ok?hex8(v):std::string("????????"));
+        if((a-start)%16==12||a+4==start+size)out+="\n";
+    }
+}
+static void specialRamWindow(std::string &out,U start,U size,unsigned &unread) {
+    out+="\nRAM BASE="+hex8(start)+" SIZE="+hex8(size)+"\n";
+    for(U a=start;a<start+size;a+=4) {
+        U v=0;bool ok=memory.read(a,v);
+        if(!ok)++unread;
+        if((a-start)%16==0)out+=hex8(a)+":";
+        out+=" "+(ok?hex8(v):std::string("????????"));
+        if((a-start)%16==12||a+4==start+size)out+="\n";
+    }
+}
+static bool specialBattlePair() {
+    U a=0,b=0;
+    return memory.read(ship::SHIP_PLAYER,a)&&ship::shipClass(a)&&
+      memory.read(ship::SHIP_ENEMY,b)&&ship::shipClass(b)&&
+      ship::eq(memory,ship::SHIP_PLAYER+0x50,ship::SHIP_ENEMY)&&
+      ship::eq(memory,ship::SHIP_ENEMY+0x50,ship::SHIP_PLAYER)&&
+      ship::eq(memory,ship::SHIP_PLAYER+0x2C,0x08151190)&&
+      ship::eq(memory,ship::SHIP_ENEMY+0x2C,0x08151190);
+}
+void specialAbilityExport(MenuEntry*) {
+    if(!nameDiagnosticReady(false))return;
+    if(!MessageBox("特殊能力の固定関数と戦闘データをTXT保存します。\n通常の船バトルでも実行できます。\nゲームデータへの書き込みなし。",DialogType::DialogYesNo)())return;
+    if(!nameDiagnosticReady(false))return;
+    if(!specialCodeGuard()){MessageBox("確認済み命令と不一致。診断中止。")();return;}
+    std::string path,filename;
+    for(unsigned i=0;i<100;++i){
+        char n[40];std::snprintf(n,sizeof(n),"ship_special_%02u.txt",i);
+        filename=n;path="/luma/plugins/000400000005C300/"+filename;
+        int e=File::Exists(path);if(e==0)break;
+        if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}path.clear();
+    }
+    if(path.empty()){MessageBox("出力先が満杯です。")();return;}
+    std::string out="Slime MoriMori 3 JP v0.4.2 - special ship analysis, read only\nTITLE=000400000005C300\nGUARD_OK=1\n";
+    out+="Known normal table=00419C1C special=004239E8; normal update=00150838; special update=0018B4B0; calls=0018B398,0018B4DC.\n";
+    out+="WARNING: special +110 and +120 exceed ordinary player object stride FC. Do not swap vtables or execute enemy methods on player.\n";
+    unsigned unread=0;
+    specialCodeWindow(out,0x00419C00,0x80,unread);
+    specialCodeWindow(out,0x004239C0,0x90,unread);
+    specialCodeWindow(out,0x00150000,0x1000,unread);
+    specialCodeWindow(out,0x0018B000,0x1000,unread);
+    specialCodeWindow(out,0x0018C000,0x1000,unread);
+    // Direct ARM BL destinations in the two specific special routines only.
+    // Candidates, not a full disassembly; bounded to known executable address range.
+    std::vector<U> targets;
+    for(U a=0x0018B398;a<0x0018B920;a+=4){
+        U op=0;if(!ship::nativeWord(codeMemory,a,op))continue;
+        if((op&0x0F000000)!=0x0B000000||(op>>28)==15)continue;
+        int64_t off=op&0xFFFFFF;if(off&0x800000)off-=0x1000000;
+        int64_t dest=int64_t(a)+8+off*4;
+        if(dest<0x00100000||dest>0x003F6F00)continue;
+        U t=U(dest);out+="BL_CANDIDATE "+hex8(a)+" -> "+hex8(t)+"\n";
+        if(targets.size()<64&&std::find(targets.begin(),targets.end(),t)==targets.end())targets.push_back(t);
+    }
+    for(U t:targets)specialCodeWindow(out,t,0x100,unread);
+    bool paired=specialBattlePair();
+    out+="\nBATTLE_PAIR_OK="+std::to_string(paired)+"\n";
+    specialRamWindow(out,0x0817E330,0x50,unread);
+    specialRamWindow(out,0x0817F258,0x98,unread);
+    if(paired){
+        specialRamWindow(out,ship::SHIP_PLAYER,0xFC,unread);
+        specialRamWindow(out,ship::SHIP_ENEMY,0xFC,unread);
+        // No arbitrary pointer chasing; only the four verified model object slots.
+        for(U base:{ship::SHIP_PLAYER,ship::SHIP_ENEMY})for(unsigned slot=0;slot<4;++slot){
+            U p=0;if(memory.read(base+4+slot*8,p)&&p>=0x08100000&&p<=0x085FFFBC&&
+              !(p&3)&&ship::eq(memory,p,0x004205E8))specialRamWindow(out,p,0x44,unread);
+        }
+    }
+    out+="\nUNREAD_WORDS="+std::to_string(unread)+"\n";
+    if(!tableSave(path,out)){MessageBox("TXT保存失敗。途中ファイルが残る場合があります。")();return;}
+    MessageBox("TXT保存成功\n"+filename+"\n戦闘ペア "+std::to_string(paired)+" / 未読 "+std::to_string(unread)+"\n読み取りのみ")();
 }
 
 static std::string hex16(uint16_t v) {
@@ -3731,7 +3936,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,4,0,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,4,2,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -3746,7 +3951,11 @@ int main(void) {
     *m += new MenuEntry("装備画面に反映（自動取得）",nullptr,equipAuto);
     *m += new MenuEntry("装備画面に反映（手動）",nullptr,equipApply);
     *m += new MenuEntry("装備変更を戻す",nullptr,equipRestore);
-    MenuFolder *enemyShip=new MenuFolder("敵専用船の調査（読取のみ）");
+    MenuFolder *enemyShip=new MenuFolder("敵専用船（試作）");
+    *enemyShip += new MenuEntry("現在の船体・装備ID",nullptr,shipPartStatus);
+    *enemyShip += new MenuEntry("敵専用船に変更（港のみ）",nullptr,shipPartApply);
+    *enemyShip += new MenuEntry("元の船に戻す（今回の起動中）",nullptr,shipPartRestore);
+    *enemyShip += new MenuEntry("特殊能力の調査TXT保存（読取のみ）",nullptr,specialAbilityExport);
     *enemyShip += new MenuEntry("敵船・味方船データをTXT保存",nullptr,shipSurveyExport);
     *m += enemyShip;
     MenuFolder *crew=new MenuFolder("仲間ID変更（試作）");
