@@ -1681,6 +1681,151 @@ static void localCompare(NameReader &r,const LocalReport &before,LocalReport &cu
     }
 }
 
+// v0.4.0: paired ship records and read-only pointer discovery.
+// The known stat structures are anchors, not confirmed model/layout IDs.
+struct ShipWord {U addr,value;bool ok;};
+struct ShipWindow {U base;unsigned kind;std::vector<ShipWord> words;};
+struct ShipMatch {U addr;unsigned side,kind,score;};
+struct ShipLink {U addr,target;unsigned kind,side;};
+struct ShipSeed {U addr;unsigned side,kind;};
+struct ShipSurvey {
+    bool guard=false;
+    U max[2]{},cur[2]{},atk[2]{},spd[2]{},owner=0;
+    U crew[2][4]{};
+    unsigned pages=0,unread=0,refPages=0,refUnread=0,matchTotal[2][3]{},linkTotal=0;
+    std::vector<ShipWindow> windows;
+    std::vector<ShipMatch> matches;
+    std::vector<ShipSeed> seeds;
+    std::vector<ShipLink> links;
+};
+static bool shipSurveyGuard(NameReader &r,ShipSurvey &d) {
+    const U a[]={0x08215DE8,0x08215DFC,0x08215E00,0x08215E1C};
+    const U v[]={0x08151190,0x3F800000,0x3F000000,0xFFFFFFFF};
+    for(unsigned i=0;i<4;++i){U x;if(!nativeWord(r,a[i],x)||x!=v[i])return false;}
+    for(unsigned k=0;k<2;++k) {
+        U base=MAX+k*0xFC,mirror;
+        if(!nativeWord(r,base,d.max[k])||!nativeWord(r,base+4,d.atk[k])||
+           !nativeWord(r,base+8,d.spd[k])||!nativeWord(r,CUR+k*0xFC,d.cur[k])||
+           !nativeWord(r,MIR+k*0xFC,mirror)||mirror!=d.cur[k]||!d.max[k]||
+           d.max[k]>INT_MAX||!d.cur[k]||d.cur[k]>d.max[k])return false;
+        // Enemy attack/speed offsets are hypotheses at the same relative positions.
+        // Do not reject a usable battle just because those raw words are not floats.
+        if(k==0&&(!plausibleFloat(d.atk[k])||!plausibleFloat(d.spd[k])))return false;
+        for(unsigned j=0;j<(k?4u:3u);++j) {
+            if(!nativeWord(r,0x0817F25C+k*0x48+j*4,d.crew[k][j])||d.crew[k][j]>0xFF)return false;
+            if(!k){U x;if(!nativeWord(r,CREW_BASE+j*4,x)||x!=d.crew[k][j])return false;}
+        }
+    }
+    return nativeWord(r,PTR,d.owner)&&d.owner>=0x08400024&&d.owner<0x08600000&&!(d.owner&3);
+}
+static bool shipSurveyPtr(U v) {
+    return !(v&3)&&(codeAllowed(v,4)||tacticTextAllowed(v,4));
+}
+static bool shipSurveyRam(U v) {
+    return !(v&3)&&((v>=0x08100000&&v<0x08230000)||(v>=0x08400000&&v<0x08600000));
+}
+static void shipSurveySeed(ShipSurvey &d,U addr,unsigned side,unsigned kind) {
+    if(!shipSurveyPtr(addr)||d.seeds.size()>=192)return;
+    for(const auto &s:d.seeds)if(s.addr==addr)return;
+    d.seeds.push_back({addr,side,kind});
+}
+static void shipSurveyWindow(NameReader &r,ShipSurvey &d,U base,unsigned bytes,unsigned kind,bool follow,unsigned side) {
+    if(d.windows.size()>=96)return;
+    for(const auto &w:d.windows)if(w.base==base&&w.words.size()==bytes/4)return;
+    ShipWindow w{};w.base=base;w.kind=kind;
+    for(unsigned i=0;i<bytes;i+=4) {
+        U a=base+i,v=0;bool ok=nativeWord(r,a,v);
+        w.words.push_back({a,v,ok});
+        if(follow&&ok&&shipSurveyRam(v))shipSurveySeed(d,v,side,2);
+    }
+    d.windows.push_back(std::move(w));
+}
+static void shipSurveyAdd(ShipSurvey &d,U a,unsigned side,unsigned kind,unsigned score) {
+    ++d.matchTotal[side][kind];
+    unsigned n=0;size_t weak=d.matches.size();
+    for(size_t i=0;i<d.matches.size();++i)if(d.matches[i].side==side&&d.matches[i].kind==kind) {
+        ++n;if(weak==d.matches.size()||d.matches[i].score<d.matches[weak].score)weak=i;
+    }
+    ShipMatch h{a,side,kind,score};
+    if(n<24)d.matches.push_back(h);
+    else if(weak<d.matches.size()&&score>d.matches[weak].score)d.matches[weak]=h;
+}
+static void shipSurveyFind(ShipSurvey &d,U addr,const uint8_t *b,unsigned n) {
+    if(n<8)return;
+    U x=name32(b),y=name32(b+4);
+    for(unsigned k=0;k<2;++k) {
+        bool stats=plausibleFloat(d.atk[k])&&plausibleFloat(d.spd[k]);
+        // (HP now,max) with known heap header layout. Score signatures separately.
+        if(x==d.cur[k]&&y==d.max[k]) {
+            unsigned score=1;
+            if(n>=44) {
+                if(name32(b+8)==2&&(name32(b+12)==1||name32(b+12)==2))score+=4;
+                if(name32(b+16)==0&&name32(b+20)==0)score+=2;
+                if(stats&&name32(b+24)==d.atk[k]&&name32(b+28)==d.spd[k])score+=6;
+                if(name32(b+36)==0x5544&&name32(b+40)==0x140)score+=8;
+            }
+            shipSurveyAdd(d,addr,k,0,score);
+        }
+        // Max HP followed by exact observed/candidate attack and speed words.
+        if(n>=12&&stats&&x==d.max[k]&&y==d.atk[k]&&name32(b+8)==d.spd[k])shipSurveyAdd(d,addr,k,1,10);
+        if(d.max[k]!=d.cur[k]&&x==d.max[k]&&y==d.cur[k])shipSurveyAdd(d,addr,k,2,1);
+    }
+}
+static void shipSurveyCollect(NameReader &r,ShipSurvey &d) {
+    d=ShipSurvey{};if(!shipSurveyGuard(r,d))return;d.guard=true;
+    // Capture narrow records for equipment IDs, battle descriptors, and linked HP records.
+    shipSurveyWindow(r,d,0x0817E300,0x100,0,false,0);
+    shipSurveyWindow(r,d,0x0817F240,0xC0,1,true,2);
+    shipSurveyWindow(r,d,0x08215DC0,0x240,2,true,2);
+    shipSurveyWindow(r,d,PTR-0x20,0x80,3,true,0);
+    shipSurveyWindow(r,d,d.owner-0x24,0x100,4,true,0);
+    for(unsigned k=0;k<2;++k) {
+        U a=MAX+k*0xFC;
+        shipSurveySeed(d,a-4,k,0);shipSurveySeed(d,a,k,0);
+        shipSurveySeed(d,CUR+k*0xFC,k,0);
+        shipSurveySeed(d,0x0817F25C+k*0x48,k,0);
+    }
+    shipSurveySeed(d,d.owner,0,0);shipSurveySeed(d,d.owner-0x24,0,0);
+    const TextRange ranges[]={{0x08100000,0x08230000},{0x08400000,0x08600000}};
+    std::vector<uint8_t> buf(4096);
+    for(const auto &rg:ranges)for(U p=rg.start;p<rg.end;p+=4096) {
+        if(!r.read(p,buf.data(),4096)){++d.unread;continue;}++d.pages;
+        for(unsigned i=0;i<4096;i+=4) {
+            U x=name32(buf.data()+i);
+            if(x!=d.cur[0]&&x!=d.cur[1]&&x!=d.max[0]&&x!=d.max[1])continue;
+            if(i+44<=4096)shipSurveyFind(d,p+i,buf.data()+i,44);
+            else {uint8_t tail[44];unsigned n=unsigned(std::min<uint64_t>(44,uint64_t(rg.end)-(p+i)));
+                if(n>=8&&r.read(p+i,tail,n))shipSurveyFind(d,p+i,tail,n);}
+        }
+    }
+    std::stable_sort(d.matches.begin(),d.matches.end(),[](const ShipMatch&a,const ShipMatch&b){return a.score>b.score;});
+    // Only follow the best anchored matches, never memcpy a whole ship object or asset.
+    unsigned saved[2]{};
+    for(const auto &h:d.matches)if(h.score>=8&&saved[h.side]<12) {
+        ++saved[h.side];
+        shipSurveyWindow(r,d,h.addr-0x20,0xC0,5,true,h.side);
+        shipSurveySeed(d,h.addr,h.side,1);
+        if(h.kind==0){shipSurveySeed(d,h.addr+0x24,h.side,1);}
+    }
+    // Bounded first-level pointed-to metadata, no recursive pointer chasing.
+    unsigned linked=0;
+    for(const auto &s:d.seeds)if(s.kind==2&&linked<48&&shipSurveyRam(s.addr)) {
+        shipSurveyWindow(r,d,s.addr,0x40,6,false,s.side);++linked;
+    }
+    std::sort(d.seeds.begin(),d.seeds.end(),[](const ShipSeed&a,const ShipSeed&b){return a.addr<b.addr;});
+    if(d.seeds.empty())return;
+    for(const auto &rg:ranges)for(U p=rg.start;p<rg.end;p+=4096) {
+        if(!r.read(p,buf.data(),4096)){++d.refUnread;continue;}++d.refPages;
+        for(unsigned i=0;i<4096;i+=4) {
+            U v=name32(buf.data()+i);
+            if(v<d.seeds.front().addr||v>d.seeds.back().addr)continue;
+            auto it=std::lower_bound(d.seeds.begin(),d.seeds.end(),v,[](const ShipSeed&s,U a){return s.addr<a;});
+            if(it==d.seeds.end()||it->addr!=v)continue;
+            ++d.linkTotal;if(d.links.size()<384)d.links.push_back({p+i,v,it->kind,it->side});
+        }
+    }
+}
+
 struct NameHit { U address; uint16_t next; bool hasNext; };
 struct NameResults {
     std::vector<NameHit> hits[NAME_KEYS];
@@ -3422,6 +3567,56 @@ static void localExport(bool compare) {
 void localCapture(MenuEntry*){localExport(false);}
 void localAfter(MenuEntry*){localExport(true);}
 
+static std::string shipSurveyReport(const ship::ShipSurvey &d) {
+    std::string out="Slime MoriMori 3 JP v0.4.0 - enemy ship read-only survey\nTITLE=000400000005C300\nGUARD_OK=1\n";
+    out+="OWNER_PTR="+hex8(d.owner)+"\n";
+    for(unsigned k=0;k<2;++k) {
+        out+=k?"ENEMY ":"PLAYER ";
+        out+="MAX="+std::to_string(d.max[k])+" CUR="+std::to_string(d.cur[k])+" ATK_RAW="+hex8(d.atk[k])+" SPD_RAW="+hex8(d.spd[k])+" CREW=";
+        for(unsigned j=0;j<(k?4u:3u);++j)out+=crewHex(d.crew[k][j])+" ";
+        out+="\n";
+    }
+    out+="Enemy ATK/SPD raw offsets, models, equipment and facility IDs are not verified.\n";
+    out+="PAGES="+std::to_string(d.pages)+" UNREAD="+std::to_string(d.unread)+" REF_PAGES="+std::to_string(d.refPages)+
+        " REF_UNREAD="+std::to_string(d.refUnread)+" LINK_TOTAL="+std::to_string(d.linkTotal)+" LINK_SAVED="+std::to_string(d.links.size())+"\n";
+    for(unsigned k=0;k<2;++k)for(unsigned j=0;j<3;++j)out+="SIDE="+std::to_string(k)+" MATCH_KIND="+std::to_string(j)+" TOTAL="+std::to_string(d.matchTotal[k][j])+"\n";
+    out+="\nWINDOWS (kind 0 equipment neighborhood, 1 paired crew records, 2 battle stats, 3 owner, 4 player heap, 5 anchored match, 6 pointer preview)\n";
+    for(const auto &w:d.windows) {
+        out+="BASE="+hex8(w.base)+" KIND="+std::to_string(w.kind)+"\n";
+        for(unsigned i=0;i<w.words.size();++i) {
+            const auto &h=w.words[i];if(i%4==0)out+=hex8(h.addr)+":";
+            out+=" "+(h.ok?hex8(h.value):"????????");
+            if(i%4==3||i+1==w.words.size())out+="\n";
+        }
+    }
+    out+="\nMATCHES: address side kind score (0 current,max; 1 max,attack,speed; 2 max,current)\n";
+    for(const auto &h:d.matches)out+=hex8(h.addr)+" "+std::to_string(h.side)+" "+std::to_string(h.kind)+" score="+std::to_string(h.score)+"\n";
+    out+="\nLINKS: address pointer side kind (0 fixed anchor, 1 stat match, 2 metadata pointer)\n";
+    for(const auto &h:d.links)out+=hex8(h.addr)+" "+hex8(h.target)+" "+std::to_string(h.side)+" "+std::to_string(h.kind)+"\n";
+    return out;
+}
+void shipSurveyExport(MenuEntry*) {
+    if(!nameDiagnosticReady(false))return;
+    if(!MessageBox("敵船と味方船のデータを読み取ります。\n船バトル中に実行してください。\nゲームデータは変更しません。",DialogType::DialogYesNo)())return;
+    if(!nameDiagnosticReady(false))return;
+    std::string path,filename;
+    for(unsigned i=0;i<100;++i) {
+        char n[40];std::snprintf(n,sizeof(n),"enemy_ship_%02u.txt",i);
+        filename=n;path="/luma/plugins/000400000005C300/"+filename;
+        int exists=File::Exists(path);
+        if(exists==0)break;
+        if(exists!=1){MessageBox("SDフォルダを確認できません。")();return;}
+        path.clear();
+    }
+    if(path.empty()){MessageBox("出力先が満杯です。")();return;}
+    ship::ShipSurvey d;ship::shipSurveyCollect(messageMemory,d);
+    if(!d.guard){MessageBox("戦闘データを確認できません。\n船バトル中に、HP設定の自動反映を停止して実行してください。")();return;}
+    if(!tableSave(path,shipSurveyReport(d))){MessageBox("TXT保存失敗。途中ファイルが残る場合があります。")();return;}
+    MessageBox msg("TXT保存成功\n"+filename+"\n味方最大HP "+std::to_string(d.max[0])+
+        " / 敵最大HP "+std::to_string(d.max[1])+"\n候補 "+std::to_string(d.matches.size())+
+        " / 参照 "+std::to_string(d.linkTotal)+"\n未読 "+std::to_string(d.unread+d.refUnread));msg();
+}
+
 static std::string hex16(uint16_t v) {
     char buf[8]; std::snprintf(buf,sizeof(buf),"%04X",unsigned(v)); return std::string(buf);
 }
@@ -3536,7 +3731,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,3,4,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,4,0,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -3551,6 +3746,9 @@ int main(void) {
     *m += new MenuEntry("装備画面に反映（自動取得）",nullptr,equipAuto);
     *m += new MenuEntry("装備画面に反映（手動）",nullptr,equipApply);
     *m += new MenuEntry("装備変更を戻す",nullptr,equipRestore);
+    MenuFolder *enemyShip=new MenuFolder("敵専用船の調査（読取のみ）");
+    *enemyShip += new MenuEntry("敵船・味方船データをTXT保存",nullptr,shipSurveyExport);
+    *m += enemyShip;
     MenuFolder *crew=new MenuFolder("仲間ID変更（試作）");
     *crew += new MenuEntry("現在の仲間IDを確認",nullptr,crewReport);
     *crew += new MenuEntry("1人目のIDを変更",nullptr,crew1);
