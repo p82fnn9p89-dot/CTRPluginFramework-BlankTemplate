@@ -2158,6 +2158,86 @@ struct Engine {
         if ((!cfg.statsOn||statsDone)&&(!cfg.hpOn||hpDone)) status="反映済み：次の戦闘待ち";
     }
 };
+// v0.4.6: ally-side retaliation prototype. No game object extension, no native
+// function invocation, no patches. The only write is the verified enemy HP
+// manager field, equivalent to the confirmed HP subtraction leaf routine.
+struct ReflectSnapshot {
+    U root=0,side[2]={},model[2]={},instance[2]={};
+    U hp[2]={},max[2]={},hits=0;
+};
+enum ReflectRead { ReflectInvalid, ReflectWait, ReflectReady };
+static bool reflectRam(U a,U size) {
+    return !(a&3)&&a>=0x08100000&&uint64_t(a)+size<=0x08600000;
+}
+static ReflectRead reflectRead(Memory &m,U root,ReflectSnapshot &s) {
+    s=ReflectSnapshot();s.root=root;
+    if(!reflectRam(root,12)||!eq(m,SHIP_PARTS,SPECIAL_PARTS)||
+       !m.read(root+4,s.side[0])||!m.read(root+8,s.side[1])||
+       !reflectRam(s.side[0],0x140)||!reflectRam(s.side[1],0x140)||
+       s.side[1]!=s.side[0]+0x150)return ReflectInvalid;
+    bool sync=true;
+    for(unsigned i=0;i<2;++i) {
+        U base=i?SHIP_ENEMY:SHIP_PLAYER,peer=i?SHIP_PLAYER:SHIP_ENEMY;
+        U flag=0,hp=0,mirror=0,max=0;
+        if(!eq(m,base,SHIP_NORMAL_TABLE)||!eq(m,base+0x2C,0x08151190)||
+           !eq(m,base+0x50,peer)||!m.read(base+0x4C,flag)||((flag>>8)&0xFF)!=i||
+           !m.read(base+4,s.model[i])||!reflectRam(s.model[i],4)||
+           !m.read(base+0x58,s.instance[i])||
+           !m.read(base+0x30,max)||!max||max>INT_MAX||
+           !m.read(base+0xC0,hp)||!m.read(base+0xC4,mirror)||
+           !m.read(s.side[i]+0x11C,s.hp[i])||!m.read(s.side[i]+0x120,s.max[i])||
+           s.max[i]!=max||s.hp[i]>max||hp>max||mirror>max||
+           !s.hp[i]||!hp)return ReflectInvalid;
+        if(hp!=s.hp[i]||mirror!=hp)sync=false;
+    }
+    if(!m.read(SHIP_PLAYER+0xE0,s.hits)||s.hits>1000000)return ReflectInvalid;
+    return sync?ReflectReady:ReflectWait;
+}
+static bool reflectSameBattle(const ReflectSnapshot &a,const ReflectSnapshot &b) {
+    return a.root==b.root&&a.side[0]==b.side[0]&&a.side[1]==b.side[1]&&
+        a.model[0]==b.model[0]&&a.model[1]==b.model[1]&&
+        a.instance[0]==b.instance[0]&&a.instance[1]==b.instance[1]&&
+        a.max[0]==b.max[0]&&a.max[1]==b.max[1];
+}
+struct ReflectTrial {
+    bool active=false,fault=false;
+    U lastHits=0,next=12,remaining=0,wait=0,bursts=0,shots=0,lastEnemy=0;
+    ReflectSnapshot battle;
+    void stop(bool bad=false){active=false;fault=bad;remaining=0;}
+    bool start(Memory &m,U root) {
+        ReflectSnapshot s;
+        if(reflectRead(m,root,s)!=ReflectReady||s.hits!=0)return false;
+        *this=ReflectTrial();battle=s;lastEnemy=s.hp[1];active=true;return true;
+    }
+    bool observe(Memory &m,U root) {
+        if(!active)return false;
+        ReflectSnapshot s;ReflectRead r=reflectRead(m,root,s);
+        if(r==ReflectInvalid||!reflectSameBattle(battle,s)||s.hits<lastHits||
+           s.hits-lastHits>128){stop();return false;}
+        lastHits=s.hits;lastEnemy=s.hp[1];
+        if(!remaining&&lastHits>=next){remaining=5;next+=12;++bursts;wait=0;}
+        if(!remaining)return false;
+        if(wait)--wait;
+        return r==ReflectReady&&wait==0;
+    }
+    // Recheck immediately before the single word write in the frame-synchronized callback.
+    bool apply(Memory &m,U root) {
+        if(!active||!remaining||wait)return false;
+        ReflectSnapshot s;ReflectRead r=reflectRead(m,root,s);
+        if(r==ReflectInvalid||!reflectSameBattle(battle,s)||s.hits<lastHits||
+           s.hits-lastHits>128){stop();return false;}
+        if(r!=ReflectReady)return false;
+        U addr=s.side[1]+0x11C;
+        U after=s.hp[1]>50?s.hp[1]-50:0;
+        if(!m.writable(addr)||!eq(m,root+8,s.side[1])||!eq(m,addr,s.hp[1])){
+            stop(true);return false;
+        }
+        if(!m.write(addr,after)||!eq(m,addr,after)){stop(true);return false;}
+        --remaining;++shots;lastEnemy=after;wait=8;
+        if(!after)stop();
+        return true;
+    }
+};
 }
 #ifndef SHIP_HOST_TEST
 using namespace CTRPluginFramework;
@@ -3893,6 +3973,64 @@ static bool specialBattlePair() {
       ship::eq(memory,ship::SHIP_PLAYER+0x2C,0x08151190)&&
       ship::eq(memory,ship::SHIP_ENEMY+0x2C,0x08151190);
 }
+// Activation only while paused, current battle only, special parts only.
+static ship::ReflectTrial reflectTrial;
+static MenuEntry *reflectRunner=nullptr;
+static bool reflectRoot(U &root) {
+    const U a=0x004D5BCC;
+    MemInfo info;PageInfo page;
+    if(R_FAILED(svcQueryMemory(&info,&page,a))||
+       !(static_cast<U>(info.perm)&MEMPERM_READ)||a<info.base_addr||
+       uint64_t(a)+4>uint64_t(info.base_addr)+info.size)return false;
+    return Process::Read32(a,root);
+}
+void reflectToggle(MenuEntry*) {
+    if(reflectTrial.active){
+        reflectTrial.stop();
+        if(reflectRunner)reflectRunner->Disable();
+        MessageBox("反撃試作：OFF")();return;
+    }
+    if(!nameDiagnosticReady(false)||!specialCodeGuard())return;
+    U root=0;ship::ReflectSnapshot s;
+    if(!reflectRoot(root)||ship::reflectRead(memory,root,s)!=ship::ReflectReady||s.hits!=0){
+        MessageBox("敵専用船ID 12 12 12 12 の味方船で、最初の被弾前、双方のHPが表示された戦闘中に実行してください。")();return;
+    }
+    if(!MessageBox("今回の戦闘のみ有効。\n被弾12回で敵HPを50ずつ5回減らす試作です。\n演出・自動装填は未実装。\nセーブせず試しますか？",DialogType::DialogYesNo)())return;
+    if(!nameDiagnosticReady(false)||!specialCodeGuard()||!reflectRoot(root)||
+       !reflectTrial.start(memory,root)||!reflectRunner){
+        reflectTrial.stop();MessageBox("反撃試作：開始できません。変更なし。")();return;
+    }
+    reflectRunner->Enable();MessageBox("反撃試作：ON\n被弾12回で発動します。")();
+}
+void reflectReport(MenuEntry*) {
+    std::string text=reflectTrial.active?"反撃試作：ON":"反撃試作：OFF";
+    if(reflectTrial.fault)text+="\n書込確認失敗のため停止。再起動推奨。";
+    text+="\n被弾カウンター："+std::to_string(reflectTrial.lastHits)+
+          "\n次の発動："+std::to_string(reflectTrial.next)+
+          "\n発動："+std::to_string(reflectTrial.bursts)+
+          "\n反撃した回数："+std::to_string(reflectTrial.shots)+
+          "\n最後の敵HP："+std::to_string(reflectTrial.lastEnemy);
+    MessageBox box(text);box();
+}
+void reflectRun(MenuEntry *e) {
+    if(!reflectTrial.active){e->Disable();return;}
+    if(engine.armed){reflectTrial.stop();e->Disable();return;}
+    if(Process::IsPaused())return;
+    U root=0;
+    if(!reflectRoot(root)){reflectTrial.stop();e->Disable();return;}
+    if(reflectTrial.observe(memory,root)){
+        // Use the existing frame-synchronized plugin callback, like the
+        // original stats editor. Never call Pause from a frame callback.
+        // Re-check the live manager and state before a single aligned HP write.
+        if(!Process::IsPaused()){
+            U now=0;
+            if(!reflectRoot(now)||now!=root)reflectTrial.stop();
+            else reflectTrial.apply(memory,now);
+        }
+    }
+    if(!reflectTrial.active)e->Disable();
+}
+
 void specialAbilityExport(MenuEntry*) {
     if(!nameDiagnosticReady(false))return;
     if(!MessageBox("自動装填・反撃の関連命令を検索します。\n少し時間がかかる場合があります。\n通常の船バトル中（双方生存推奨）に実行。\nゲームデータへの書き込みなし。",DialogType::DialogYesNo)())return;
@@ -3900,13 +4038,13 @@ void specialAbilityExport(MenuEntry*) {
     if(!specialCodeGuard()){MessageBox("確認済み命令と不一致。診断中止。")();return;}
     std::string path,filename;
     for(unsigned i=0;i<100;++i){
-        char n[40];std::snprintf(n,sizeof(n),"ship_special4_%02u.txt",i);
+        char n[40];std::snprintf(n,sizeof(n),"ship_special5_%02u.txt",i);
         filename=n;path="/luma/plugins/000400000005C300/"+filename;
         int e=File::Exists(path);if(e==0)break;
         if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.4.5 - special ship cross-reference analysis, read only\nTITLE=000400000005C300\nGUARD_OK=1\n";
+    std::string out="Slime MoriMori 3 JP v0.4.6 - special ship cross-reference analysis, read only\nTITLE=000400000005C300\nGUARD_OK=1\n";
     out+="Known normal table=00419C1C special=004239E8; normal update=00150838; special update=0018B4B0; calls=0018B398,0018B4DC.\n";
     out+="WARNING: special +110 and +120 exceed ordinary player object stride FC. Do not swap vtables or execute enemy methods on player.\n";
     unsigned unread=0;
@@ -3937,7 +4075,12 @@ void specialAbilityExport(MenuEntry*) {
         {0x001B3000,0x1400}, // queued damage update at 001B3DD4
         {0x00271000,0x800},  // display helpers called by the damage queue
         {0x003F9D60,0x100},  // special event thresholds at 003F9DFC
-        {0x003E53A0,0x80}    // constructor resource identifiers
+        {0x003E53A0,0x80},   // constructor resource identifiers
+        {0x001C6800,0x1800}, // special ship allocation and side managers
+        {0x00185C00,0x1400}, // 00186060 receives special construction flag
+        {0x0026C800,0x1000}, // battle controller / ship ID lookup
+        {0x00357A00,0x600},  // side object registration
+        {0x0027FE00,0x400}   // confirmed hit counter increment
     };
     for(unsigned i=0;i<sizeof(extra)/sizeof(extra[0]);++i)
         specialCodeWindow(out,extra[i][0],extra[i][1],unread);
@@ -3987,7 +4130,7 @@ void specialStateExport(MenuEntry*) {
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
     unsigned unread=0;
-    std::string out="Slime MoriMori 3 JP v0.4.5 - battle state, read only\nBATTLE_PAIR_OK=1\n";
+    std::string out="Slime MoriMori 3 JP v0.4.6 - battle state, read only\nBATTLE_PAIR_OK=1\n";
     specialGlobals(out,unread,true);
     specialRamWindow(out,ship::SHIP_PLAYER,0xFC,unread);
     specialRamWindow(out,ship::SHIP_ENEMY,0xFC,unread);
@@ -4119,7 +4262,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,4,5,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,4,6,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -4140,6 +4283,10 @@ int main(void) {
     *enemyShip += new MenuEntry("元の船に戻す（今回の起動中）",nullptr,shipPartRestore);
     *enemyShip += new MenuEntry("自動装填・反撃の参照検索・修正版（読取のみ）",nullptr,specialAbilityExport);
     *enemyShip += new MenuEntry("戦闘状態のスナップショット（読取のみ）",nullptr,specialStateExport);
+    *enemyShip += new MenuEntry("反撃能力 ON/OFF（戦闘中の試作）",nullptr,reflectToggle);
+    *enemyShip += new MenuEntry("反撃能力の動作状況",nullptr,reflectReport);
+    reflectRunner=new MenuEntry("反撃自動処理（操作不要）",reflectRun);
+    *enemyShip += reflectRunner;
     *enemyShip += new MenuEntry("敵船・味方船データをTXT保存",nullptr,shipSurveyExport);
     *m += enemyShip;
     MenuFolder *crew=new MenuFolder("仲間ID変更（試作）");
@@ -4211,7 +4358,9 @@ int main(void) {
     *m += runner;
     m->Run();
     engine.arm(false);
+    reflectTrial.stop();
     delete m;
+    reflectRunner=nullptr;
     runner=nullptr;
     return 0;
 }
