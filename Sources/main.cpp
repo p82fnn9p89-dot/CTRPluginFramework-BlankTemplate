@@ -2158,9 +2158,9 @@ struct Engine {
         if ((!cfg.statsOn||statsDone)&&(!cfg.hpOn||hpDone)) status="反映済み：次の戦闘待ち";
     }
 };
-// v0.4.6: ally-side retaliation prototype. No game object extension, no native
-// function invocation, no patches. The only write is the verified enemy HP
-// manager field, equivalent to the confirmed HP subtraction leaf routine.
+// v0.4.7: ally-side retaliation via the verified enemy pending-damage queue.
+// The native game update consumes the queue, clamps HP and refreshes the gauge.
+// No direct HP writes, native calls, code patches or object extensions.
 struct ReflectSnapshot {
     U root=0,side[2]={},model[2]={},instance[2]={};
     U hp[2]={},max[2]={},hits=0;
@@ -2199,42 +2199,63 @@ static bool reflectSameBattle(const ReflectSnapshot &a,const ReflectSnapshot &b)
         a.instance[0]==b.instance[0]&&a.instance[1]==b.instance[1]&&
         a.max[0]==b.max[0]&&a.max[1]==b.max[1];
 }
+// Native queue object: side records at +0x14 and +0x30, each 0x1C bytes.
+// +0x14/+0x30 are the corresponding HP-manager sides. Enemy pending/rate
+// are +0x44/+0x48. Never replace nonzero pending damage or healing.
+static bool reflectQueueRead(Memory &m,U queue,const ReflectSnapshot &s,U &pending,U &rate) {
+    return reflectRam(queue,0x4C)&&eq(m,queue,0x004284E4)&&
+        eq(m,queue+0x14,s.side[0])&&eq(m,queue+0x30,s.side[1])&&
+        m.read(queue+0x44,pending)&&m.read(queue+0x48,rate);
+}
 struct ReflectTrial {
     bool active=false,fault=false;
-    U lastHits=0,next=12,remaining=0,wait=0,bursts=0,shots=0,lastEnemy=0;
+    U lastHits=0,next=12,remaining=0,wait=0,bursts=0,shots=0,lastEnemy=0,queue=0;
     ReflectSnapshot battle;
     void stop(bool bad=false){active=false;fault=bad;remaining=0;}
-    bool start(Memory &m,U root) {
-        ReflectSnapshot s;
-        if(reflectRead(m,root,s)!=ReflectReady||s.hits!=0)return false;
-        *this=ReflectTrial();battle=s;lastEnemy=s.hp[1];active=true;return true;
+    bool start(Memory &m,U root,U q) {
+        ReflectSnapshot s;U pending=0,rate=0;
+        if(reflectRead(m,root,s)!=ReflectReady||s.hits!=0||
+           !reflectQueueRead(m,q,s,pending,rate))return false;
+        *this=ReflectTrial();battle=s;queue=q;lastEnemy=s.hp[1];active=true;return true;
     }
-    bool observe(Memory &m,U root) {
+    bool observe(Memory &m,U root,U q) {
         if(!active)return false;
         ReflectSnapshot s;ReflectRead r=reflectRead(m,root,s);
-        if(r==ReflectInvalid||!reflectSameBattle(battle,s)||s.hits<lastHits||
+        U pending=0,rate=0;
+        if(r==ReflectInvalid||!reflectSameBattle(battle,s)||q!=queue||
+           !reflectQueueRead(m,q,s,pending,rate)||s.hits<lastHits||
            s.hits-lastHits>128){stop();return false;}
         lastHits=s.hits;lastEnemy=s.hp[1];
         if(!remaining&&lastHits>=next){remaining=5;next+=12;++bursts;wait=0;}
         if(!remaining)return false;
         if(wait)--wait;
-        return r==ReflectReady&&wait==0;
+        return r==ReflectReady&&wait==0&&pending==0;
     }
-    // Recheck immediately before the single word write in the frame-synchronized callback.
-    bool apply(Memory &m,U root) {
+    // The callback uses the native queue, not HP itself. Stage the rate while
+    // pending is zero, then commit pending. Native rendering follows naturally.
+    bool apply(Memory &m,U root,U q) {
         if(!active||!remaining||wait)return false;
         ReflectSnapshot s;ReflectRead r=reflectRead(m,root,s);
-        if(r==ReflectInvalid||!reflectSameBattle(battle,s)||s.hits<lastHits||
+        U pending=0,rate=0;
+        if(r==ReflectInvalid||!reflectSameBattle(battle,s)||q!=queue||
+           !reflectQueueRead(m,q,s,pending,rate)||s.hits<lastHits||
            s.hits-lastHits>128){stop();return false;}
-        if(r!=ReflectReady)return false;
-        U addr=s.side[1]+0x11C;
-        U after=s.hp[1]>50?s.hp[1]-50:0;
-        if(!m.writable(addr)||!eq(m,root+8,s.side[1])||!eq(m,addr,s.hp[1])){
+        if(r!=ReflectReady||pending!=0)return false;
+        const U p=q+0x44, a=q+0x48, amount=50;
+        if(!m.writable(p)||!m.writable(a)){stop(true);return false;}
+        if(!eq(m,p,0))return false;
+        // 50 per native update: one visible HP change for each queued pulse.
+        if(rate!=amount&&(!m.write(a,amount)||!eq(m,a,amount))){
             stop(true);return false;
         }
-        if(!m.write(addr,after)||!eq(m,addr,after)){stop(true);return false;}
-        --remaining;++shots;lastEnemy=after;wait=8;
-        if(!after)stop();
+        // Check queue identity, HP manager and zero pending again before commit.
+        if(!eq(m,root+8,s.side[1])||!reflectQueueRead(m,q,s,pending,rate)||
+           pending!=0||rate!=amount){stop(true);return false;}
+        if(!m.write(p,amount)){stop(true);return false;}
+        // Zero or a partial positive amount is valid if native consumption
+        // occurred before readback. Never retry a possibly consumed pulse.
+        if(!m.read(p,pending)||pending>amount){stop(true);return false;}
+        --remaining;++shots;wait=8;
         return true;
     }
 };
@@ -3820,6 +3841,18 @@ static bool specialCodeGuard() {
       ship::nativeWord(codeMemory,0x0018B4B8,v)&&v==0xEBFF14DE&&
       ship::nativeWord(codeMemory,0x0018B4D4,v)&&v==0xE5840110;
 }
+static bool reflectQueueGuard() {
+    const U check[][2]={
+        {0x001B4760,0xE5960014},{0x001B4770,0xE5969018},
+        {0x001B47A0,0xEB00FAF1},{0x001B47AC,0xE5860014},
+        {0x001B47EC,0xEB02F2D8},{0x00271354,0xE92D4070},
+        {0x0027DAE0,0xE5810014},{0x0027DAFC,0xE5810018}
+    };
+    for(const auto &c:check) {
+        U v=0;if(!ship::nativeWord(codeMemory,c[0],v)||v!=c[1])return false;
+    }
+    return true;
+}
 static void specialCodeWindow(std::string &out,U start,U size,unsigned &unread) {
     out+="\nCODE BASE="+hex8(start)+" SIZE="+hex8(size)+" (little endian ARM words)\n";
     for(U a=start;a<start+size;a+=4) {
@@ -3976,28 +4009,32 @@ static bool specialBattlePair() {
 // Activation only while paused, current battle only, special parts only.
 static ship::ReflectTrial reflectTrial;
 static MenuEntry *reflectRunner=nullptr;
-static bool reflectRoot(U &root) {
-    const U a=0x004D5BCC;
+static bool reflectReadGlobal(U a,U &root) {
     MemInfo info;PageInfo page;
     if(R_FAILED(svcQueryMemory(&info,&page,a))||
        !(static_cast<U>(info.perm)&MEMPERM_READ)||a<info.base_addr||
        uint64_t(a)+4>uint64_t(info.base_addr)+info.size)return false;
     return Process::Read32(a,root);
 }
+static bool reflectRoots(U &root,U &queue) {
+    return reflectReadGlobal(0x004D5BCC,root)&&reflectReadGlobal(0x004D5BBC,queue);
+}
 void reflectToggle(MenuEntry*) {
     if(reflectTrial.active){
         reflectTrial.stop();
         if(reflectRunner)reflectRunner->Disable();
-        MessageBox("反撃試作：OFF")();return;
+        MessageBox("反撃試作：OFF\n登録済みのダメージは処理される場合があります。")();return;
     }
-    if(!nameDiagnosticReady(false)||!specialCodeGuard())return;
-    U root=0;ship::ReflectSnapshot s;
-    if(!reflectRoot(root)||ship::reflectRead(memory,root,s)!=ship::ReflectReady||s.hits!=0){
+    if(!nameDiagnosticReady(false))return;
+    if(!specialCodeGuard()||!reflectQueueGuard()){MessageBox("反撃：確認済み命令と不一致。変更なし。")();return;}
+    U root=0,q=0,pending=0,rate=0;ship::ReflectSnapshot s;
+    if(!reflectRoots(root,q)||ship::reflectRead(memory,root,s)!=ship::ReflectReady||s.hits!=0||
+       !ship::reflectQueueRead(memory,q,s,pending,rate)){
         MessageBox("敵専用船ID 12 12 12 12 の味方船で、最初の被弾前、双方のHPが表示された戦闘中に実行してください。")();return;
     }
-    if(!MessageBox("今回の戦闘のみ有効。\n被弾12回で敵HPを50ずつ5回減らす試作です。\n演出・自動装填は未実装。\nセーブせず試しますか？",DialogType::DialogYesNo)())return;
-    if(!nameDiagnosticReady(false)||!specialCodeGuard()||!reflectRoot(root)||
-       !reflectTrial.start(memory,root)||!reflectRunner){
+    if(!MessageBox("今回の戦闘のみ有効。\nHP表示更新版：被弾12回でゲームのダメージ処理に50を5回登録。\n演出・自動装填は未実装。\nセーブせず試しますか？",DialogType::DialogYesNo)())return;
+    if(!nameDiagnosticReady(false)||!specialCodeGuard()||!reflectQueueGuard()||!reflectRoots(root,q)||
+       !reflectTrial.start(memory,root,q)||!reflectRunner){
         reflectTrial.stop();MessageBox("反撃試作：開始できません。変更なし。")();return;
     }
     reflectRunner->Enable();MessageBox("反撃試作：ON\n被弾12回で発動します。")();
@@ -4008,7 +4045,7 @@ void reflectReport(MenuEntry*) {
     text+="\n被弾カウンター："+std::to_string(reflectTrial.lastHits)+
           "\n次の発動："+std::to_string(reflectTrial.next)+
           "\n発動："+std::to_string(reflectTrial.bursts)+
-          "\n反撃した回数："+std::to_string(reflectTrial.shots)+
+          "\n反撃登録回数："+std::to_string(reflectTrial.shots)+
           "\n最後の敵HP："+std::to_string(reflectTrial.lastEnemy);
     MessageBox box(text);box();
 }
@@ -4016,16 +4053,16 @@ void reflectRun(MenuEntry *e) {
     if(!reflectTrial.active){e->Disable();return;}
     if(engine.armed){reflectTrial.stop();e->Disable();return;}
     if(Process::IsPaused())return;
-    U root=0;
-    if(!reflectRoot(root)){reflectTrial.stop();e->Disable();return;}
-    if(reflectTrial.observe(memory,root)){
+    U root=0,q=0;
+    if(!reflectRoots(root,q)){reflectTrial.stop();e->Disable();return;}
+    if(reflectTrial.observe(memory,root,q)){
         // Use the existing frame-synchronized plugin callback, like the
         // original stats editor. Never call Pause from a frame callback.
-        // Re-check the live manager and state before a single aligned HP write.
+        // Re-check the live manager and queue before registering damage.
         if(!Process::IsPaused()){
-            U now=0;
-            if(!reflectRoot(now)||now!=root)reflectTrial.stop();
-            else reflectTrial.apply(memory,now);
+            U now=0,nq=0;
+            if(!reflectRoots(now,nq)||now!=root||nq!=q)reflectTrial.stop();
+            else reflectTrial.apply(memory,now,nq);
         }
     }
     if(!reflectTrial.active)e->Disable();
@@ -4038,13 +4075,13 @@ void specialAbilityExport(MenuEntry*) {
     if(!specialCodeGuard()){MessageBox("確認済み命令と不一致。診断中止。")();return;}
     std::string path,filename;
     for(unsigned i=0;i<100;++i){
-        char n[40];std::snprintf(n,sizeof(n),"ship_special5_%02u.txt",i);
+        char n[40];std::snprintf(n,sizeof(n),"ship_special6_%02u.txt",i);
         filename=n;path="/luma/plugins/000400000005C300/"+filename;
         int e=File::Exists(path);if(e==0)break;
         if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.4.6 - special ship cross-reference analysis, read only\nTITLE=000400000005C300\nGUARD_OK=1\n";
+    std::string out="Slime MoriMori 3 JP v0.4.7 - special ship cross-reference analysis, read only\nTITLE=000400000005C300\nGUARD_OK=1\n";
     out+="Known normal table=00419C1C special=004239E8; normal update=00150838; special update=0018B4B0; calls=0018B398,0018B4DC.\n";
     out+="WARNING: special +110 and +120 exceed ordinary player object stride FC. Do not swap vtables or execute enemy methods on player.\n";
     unsigned unread=0;
@@ -4130,7 +4167,7 @@ void specialStateExport(MenuEntry*) {
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
     unsigned unread=0;
-    std::string out="Slime MoriMori 3 JP v0.4.6 - battle state, read only\nBATTLE_PAIR_OK=1\n";
+    std::string out="Slime MoriMori 3 JP v0.4.7 - battle state, read only\nBATTLE_PAIR_OK=1\n";
     specialGlobals(out,unread,true);
     specialRamWindow(out,ship::SHIP_PLAYER,0xFC,unread);
     specialRamWindow(out,ship::SHIP_ENEMY,0xFC,unread);
@@ -4262,7 +4299,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,4,6,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,4,7,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
