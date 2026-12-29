@@ -3803,7 +3803,8 @@ static void specialGlobals(std::string &out,unsigned &unread,bool paired) {
         specialRamWindow(out,root,0x80,unread);
     }
 }
-// v0.4.4: bounded read-only ARM cross references, only executable pages.
+// v0.4.5: bounded read-only ARM cross references, including readable fallback.
+// CTRPF on this device reports no execute permissions even for known ARM code.
 // Match known destinations/literals and immediate stores; raw matches are
 // candidates, not proof of execution or function boundaries.
 static void specialCrossRefs(std::string &out,unsigned &unread) {
@@ -3812,14 +3813,14 @@ static void specialCrossRefs(std::string &out,unsigned &unread) {
         0x0027D770,0x001F336C,0x0027DA30,0x001B45FC,0x001B3DD4};
     const U literals[]={0x004239E8,0x00419C1C,0x004D5BBC,0x004D5BCC,0x003F9DFC};
     constexpr unsigned NC=sizeof(calls)/sizeof(calls[0]),NL=sizeof(literals)/sizeof(literals[0]);
-    unsigned counts[NC+NL+2]={},kept[NC+NL+2]={},pages=0,nonexec=0,missing=0,crossMissing=0;
+    unsigned counts[NC+NL+2]={},kept[NC+NL+2]={},pages=0,nonexec=0,missing=0,crossMissing=0,self=0;
     std::vector<U> contexts;
-    out+="\nCROSS_REF_SCAN ARM WORD CANDIDATES ONLY\n";
+    out+="\nCROSS_REF_SCAN ARM WORD CANDIDATES ONLY\nMODE=READABLE_RANGE_BELOW_003F7000\n";
     alignas(4) uint8_t raw[4096];
     for(U page=begin;page<end;page+=4096) {
         bool exec=false;
         if(!codeMemory.page(page,raw,exec)){++missing;continue;}
-        if(!exec){++nonexec;continue;}
+        if(!exec)++nonexec; // not a reason to skip on this device
         ++pages;
         for(U i=0;i<4096;i+=4){
             U a=page+i,w=0;std::memcpy(&w,raw+i,4);
@@ -3847,8 +3848,12 @@ static void specialCrossRefs(std::string &out,unsigned &unread) {
                 else if((w&0xFFF)==0x11C){kind=NC+NL+1;target=0x11C;}
             }
             if(kind>=NC+NL+2)continue;
+            // Independent sanity anchors from the user's earlier fixed dumps.
+            if((a==0x0018B4C0&&target==0x0018B398)||
+               (a==0x0018B484&&target==0x0027DA30)||
+               (a==0x001B47A0&&target==0x001F336C))++self;
             ++counts[kind];
-            const unsigned cap=kind<NC+NL?48:96;
+            const unsigned cap=kind<NC+NL?64:160;
             if(kept[kind]>=cap)continue;
             ++kept[kind];
             out+="XREF K="+std::to_string(kind)+" AT="+hex8(a)+" WORD="+hex8(w)+" TARGET="+hex8(target)+"\n";
@@ -3863,9 +3868,21 @@ static void specialCrossRefs(std::string &out,unsigned &unread) {
     for(unsigned n=0;n<NC+NL+2;++n)
         out+="XREF_COUNT K="+std::to_string(n)+" TOTAL="+std::to_string(counts[n])+
              " KEPT="+std::to_string(kept[n])+"\n";
-    out+="XREF_EXEC_PAGES="+std::to_string(pages)+" NONEXEC="+std::to_string(nonexec)+
+    out+="XREF_READABLE_PAGES="+std::to_string(pages)+" EXEC_PAGES="+std::to_string(pages-nonexec)+" NONEXEC="+std::to_string(nonexec)+
          " MISSING="+std::to_string(missing)+" CROSS_LITERAL_MISSING="+std::to_string(crossMissing)+"\n";
-    for(U a:contexts)specialCodeWindow(out,a,0xC0,unread);
+    out+="XREF_SELF_TEST="+std::to_string(self)+"/3\n";
+    // Merge overlapping windows to reduce file size on the device.
+    std::sort(contexts.begin(),contexts.end());
+    U start=0,stop=0;
+    for(U a:contexts){
+        if(stop&&a>stop){
+            specialCodeWindow(out,start,stop-start,unread);
+            start=stop=0;
+        }
+        if(!stop)start=a;
+        stop=std::max(stop,a+0xC0);
+    }
+    if(stop)specialCodeWindow(out,start,stop-start,unread);
 }
 static bool specialBattlePair() {
     U a=0,b=0;
@@ -3883,13 +3900,13 @@ void specialAbilityExport(MenuEntry*) {
     if(!specialCodeGuard()){MessageBox("確認済み命令と不一致。診断中止。")();return;}
     std::string path,filename;
     for(unsigned i=0;i<100;++i){
-        char n[40];std::snprintf(n,sizeof(n),"ship_special3_%02u.txt",i);
+        char n[40];std::snprintf(n,sizeof(n),"ship_special4_%02u.txt",i);
         filename=n;path="/luma/plugins/000400000005C300/"+filename;
         int e=File::Exists(path);if(e==0)break;
         if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.4.4 - special ship cross-reference analysis, read only\nTITLE=000400000005C300\nGUARD_OK=1\n";
+    std::string out="Slime MoriMori 3 JP v0.4.5 - special ship cross-reference analysis, read only\nTITLE=000400000005C300\nGUARD_OK=1\n";
     out+="Known normal table=00419C1C special=004239E8; normal update=00150838; special update=0018B4B0; calls=0018B398,0018B4DC.\n";
     out+="WARNING: special +110 and +120 exceed ordinary player object stride FC. Do not swap vtables or execute enemy methods on player.\n";
     unsigned unread=0;
@@ -3970,10 +3987,19 @@ void specialStateExport(MenuEntry*) {
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
     unsigned unread=0;
-    std::string out="Slime MoriMori 3 JP v0.4.4 - battle state, read only\nBATTLE_PAIR_OK=1\n";
+    std::string out="Slime MoriMori 3 JP v0.4.5 - battle state, read only\nBATTLE_PAIR_OK=1\n";
     specialGlobals(out,unread,true);
     specialRamWindow(out,ship::SHIP_PLAYER,0xFC,unread);
     specialRamWindow(out,ship::SHIP_ENEMY,0xFC,unread);
+    for(unsigned side=0;side<2;++side){
+        const U base=side?ship::SHIP_ENEMY:ship::SHIP_PLAYER;
+        U hp=0,hits=0,parts=0;
+        bool ok=memory.read(base+0xC0,hp)&&memory.read(base+0xE0,hits);
+        out+="SIDE="+std::to_string(side)+" READ_OK="+std::to_string(ok)+
+             " HP="+std::to_string(hp)+" E0="+std::to_string(hits)+"\n";
+        if(side==0&&memory.read(ship::SHIP_PARTS,parts))
+            out+="PLAYER_PARTS="+hex8(parts)+"\n";
+    }
     out+="UNREAD_WORDS="+std::to_string(unread)+"\n";
     if(!tableSave(path,out)){MessageBox("TXT保存失敗。")();return;}
     MessageBox("TXT保存成功\n"+filename+"\n読み取りのみ")();
@@ -4093,7 +4119,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,4,4,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,4,5,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -4112,7 +4138,7 @@ int main(void) {
     *enemyShip += new MenuEntry("現在の船体・装備ID",nullptr,shipPartStatus);
     *enemyShip += new MenuEntry("敵専用船に変更（港のみ）",nullptr,shipPartApply);
     *enemyShip += new MenuEntry("元の船に戻す（今回の起動中）",nullptr,shipPartRestore);
-    *enemyShip += new MenuEntry("自動装填・反撃の参照検索TXT（読取のみ）",nullptr,specialAbilityExport);
+    *enemyShip += new MenuEntry("自動装填・反撃の参照検索・修正版（読取のみ）",nullptr,specialAbilityExport);
     *enemyShip += new MenuEntry("戦闘状態のスナップショット（読取のみ）",nullptr,specialStateExport);
     *enemyShip += new MenuEntry("敵船・味方船データをTXT保存",nullptr,shipSurveyExport);
     *m += enemyShip;
