@@ -1464,6 +1464,122 @@ static void descCollect(NameReader &r,DescReport &d,bool runtime) {
     }
 }
 
+// v0.3.2: direct callers of the observed leaf function and bounded second-hop candidates.
+constexpr U LOOKUP_ENTRY=0x002B21F0;
+struct LookupHit {U addr,target,op,entry,literal;unsigned kind,depth;};
+struct LookupLiteral {U call,addr,value,op;unsigned kind;};
+struct LookupReport {
+    bool guard=false;
+    unsigned pages[2]{},unread[2]{},total[2]{},ptrTotal=0,litTotal=0;
+    std::vector<LookupHit> hits,pointers;
+    std::vector<LookupLiteral> literals;
+    std::vector<U> entries;
+};
+static bool lookupGuard(NameReader &r) {
+    if(!descGuard(r))return false;
+    const U w[]={0xE59F1004,0xE0810180,0xE12FFF1E,DESC};
+    for(unsigned i=0;i<4;++i){U v;if(!nativeWord(r,LOOKUP_ENTRY+4*i,v)||v!=w[i])return false;}
+    return true;
+}
+static bool lookupArmBranch(U a,U op,U &v,unsigned &kind) {
+    if((op>>28)==15||(op&0x0E000000)!=0x0A000000)return false;
+    int64_t off=op&0xFFFFFF;if(off&0x800000)off-=0x1000000;
+    int64_t p=int64_t(a)+8+off*4;
+    if(p<CODE_MIN||p>=0x003F7000)return false;
+    v=U(p);kind=(op&(1u<<24))?0:1;return true; // BL, B
+}
+static bool lookupThumbBlx(U a,uint16_t hi,uint16_t lo,U &v) {
+    if((hi&0xF800)!=0xF000||(lo&0xF801)!=0xE800)return false;
+    int64_t off=hi&0x7FF;if(off&0x400)off-=0x800;
+    int64_t p=int64_t((a+4)&~U(3))+off*4096+((lo&0x7FF)*2);
+    if(p<CODE_MIN||p>=0x003F7000||(p&3))return false;
+    v=U(p);return true;
+}
+static bool lookupTarget(const LookupReport &d,U v,unsigned depth) {
+    if(!depth)return v==LOOKUP_ENTRY;
+    return v!=LOOKUP_ENTRY&&std::binary_search(d.entries.begin(),d.entries.end(),v);
+}
+static void lookupEntry(LookupReport &d,U v) {
+    if(v&&v!=LOOKUP_ENTRY&&d.entries.size()<64&&std::find(d.entries.begin(),d.entries.end(),v)==d.entries.end())
+        d.entries.push_back(v);
+}
+static bool lookupReadLiteral(NameReader &r,U a,U op,U &lit,U &v) {
+    return codeArmLiteral(op,a,lit)&&nativeWord(r,lit,v);
+}
+static void lookupCaptureLiterals(NameReader &r,LookupReport &d,U call,unsigned kind) {
+    // Nearby candidate argument loads; no claim they actually reach the call.
+    if(kind==2)return; // Thumb is reported separately with raw surrounding words.
+    for(int i=-12;i<=6;++i) {
+        U a=U(int64_t(call)+4*i),op,v,lit;
+        if(!codeAllowed(a,4)||!nativeWord(r,a,op))continue;
+        unsigned k=0;
+        if(lookupReadLiteral(r,a,op,lit,v))k=1;
+        else if(msgImmediate(op,v))k=2;
+        else if(codeArmAdr(op,a,v))k=3;
+        else {U op2;if(!nativeWord(r,a+4,op2)||!codeArmBuild(op,op2,v))continue;k=4;}
+        // Keep exact known candidate IDs/offsets and pointer-like arguments, and all nearby literal loads.
+        if(k!=1&&!msgClass(v)&&!descTarget(v)&&!(v>=CODE_MIN&&v<CODE_END))continue;
+        ++d.litTotal;
+        if(d.literals.size()<512)d.literals.push_back({call,a,v,op,k});
+    }
+}
+static void lookupAdd(NameReader &r,LookupReport &d,U a,U v,U op,unsigned kind,unsigned depth,U lit=0) {
+    ++d.total[depth];
+    if(d.hits.size()>=384)return;
+    U entry=kind==2?0:descEntry(r,a);
+    d.hits.push_back({a,v,op,entry,lit,kind,depth});
+    if(!depth) {
+        lookupEntry(d,entry);
+        // A direct unconditional tail jump can itself serve as a callable thunk.
+        if(kind==1&&(op>>28)==14)lookupEntry(d,a);
+        // LDR pc,[pc,...] makes a direct pointer trampoline.
+        if(kind==3&&(op>>28)==14)lookupEntry(d,a);
+    }
+    lookupCaptureLiterals(r,d,a,kind);
+}
+static void lookupCollect(NameReader &r,LookupReport &d,bool runtime) {
+    d=LookupReport{};if(!lookupGuard(r))return;d.guard=true;
+    const TextRange ranges[]={{CODE_MIN,CODE_END},{0x08100000,0x08230000},{0x08400000,0x08600000}};
+    std::vector<uint8_t> buf(4096);
+    for(unsigned depth=0;depth<2;++depth) {
+        if(depth) {
+            if(d.entries.empty())break;
+            std::sort(d.entries.begin(),d.entries.end());
+        }
+        for(unsigned j=0;j<(!depth&&runtime?3u:1u);++j)for(U p=ranges[j].start;p<ranges[j].end;p+=4096) {
+            if(depth&&p>=0x003F7000)continue;
+            if(!r.read(p,buf.data(),4096)){++d.unread[depth];continue;}++d.pages[depth];
+            for(unsigned i=0;i<4096;i+=4) {
+                U a=p+i,op=name32(buf.data()+i),v,k,lit;
+                if(!depth&&op==LOOKUP_ENTRY) {
+                    ++d.ptrTotal;if(d.pointers.size()<128)d.pointers.push_back({a,op,0,0,0,5,depth});
+                }
+                if(j||p>=0x003F7000)continue;
+                if(lookupArmBranch(a,op,v,k)&&lookupTarget(d,v,depth))lookupAdd(r,d,a,v,op,k,depth);
+                // ARM literal loads into any register, including PC (trampoline).
+                U rd=(op>>12)&15;
+                if((op>>28)!=15&&(op&0x0F7F0000)==0x051F0000) {
+                    U off=op&0xFFF;lit=(op&(1u<<23))?a+8+off:a+8-off;
+                    if((lit&3)||!codeAllowed(lit,4))continue;
+                    bool ok=lit>=p&&lit+4<=p+4096;
+                    if(ok)v=name32(buf.data()+lit-p);else ok=nativeWord(r,lit,v);
+                    if(ok&&lookupTarget(d,v,depth))lookupAdd(r,d,a,v,op,rd==15?3:4,depth,lit);
+                }
+            }
+            if(j||p>=0x003F7000)continue;
+            for(unsigned i=0;i<4096;i+=2) {
+                uint16_t hi=name16(buf.data()+i),lo;
+                if((hi&0xF800)!=0xF000)continue;
+                if(i+4<=4096)lo=name16(buf.data()+i+2);
+                else {uint8_t x[2];if(!r.read(p+i+2,x,2))continue;lo=name16(x);}
+                U a=p+i,v;
+                if(lookupThumbBlx(a,hi,lo,v)&&lookupTarget(d,v,depth))
+                    lookupAdd(r,d,a,v,U(hi)|(U(lo)<<16),2,depth);
+            }
+        }
+    }
+}
+
 struct NameHit { U address; uint16_t next; bool hasNext; };
 struct NameResults {
     std::vector<NameHit> hits[NAME_KEYS];
@@ -3088,6 +3204,63 @@ void descriptorExport(MenuEntry*) {
     } else MessageBox("TXT保存失敗。途中ファイルが残る場合があります。")();
 }
 
+static std::string lookupWideContext(U a) {
+    std::string out;
+    U base=a&~U(3);
+    for(int i=-12;i<=8;++i) {
+        U p=U(int64_t(base)+4*i),v;
+        if(i!=-12)out+=" ";
+        out+=hex8(p)+":"+(ship::nativeWord(messageMemory,p,v)?hex8(v):"????????");
+    }
+    return out;
+}
+static std::string lookupReportText(const ship::LookupReport &d,bool runtime) {
+    std::string out="Slime MoriMori 3 JP v0.3.2 - leaf function callers\nTITLE=000400000005C300\nMODE=";
+    out+=runtime?"STATIC_AND_RAM":"STATIC_ONLY";
+    out+="\nGUARD_OK=1 LOOKUP_ENTRY=002B21F0 DESCRIPTOR=004C4778\n";
+    for(unsigned i=0;i<2;++i)out+="DEPTH="+std::to_string(i+1)+" PAGES="+std::to_string(d.pages[i])+
+        " UNREAD="+std::to_string(d.unread[i])+" TOTAL="+std::to_string(d.total[i])+"\n";
+    out+="SAVED="+std::to_string(d.hits.size())+" POINTER_TOTAL="+std::to_string(d.ptrTotal)+
+        " POINTER_SAVED="+std::to_string(d.pointers.size())+" ENTRY_CANDIDATES="+std::to_string(d.entries.size())+
+        " NEARBY_VALUES_TOTAL="+std::to_string(d.litTotal)+" NEARBY_VALUES_SAVED="+std::to_string(d.literals.size())+"\n";
+    out+="Unverified ARM/Thumb interpretations; nearby values are NOT proven arguments. Entry candidates are heuristic.\n";
+    out+="\nENTRY_CANDIDATES: address\n";
+    for(U a:d.entries)out+=hex8(a)+"\n";
+    out+="\nREFERENCES: depth address target instruction kind entry_candidate literal context\n";
+    const char *kinds[]={"ARM_BL","ARM_B","THUMB_BLX","ARM_LDR_PC","ARM_LDR_REG"};
+    for(const auto &h:d.hits)out+=std::to_string(h.depth+1)+" "+hex8(h.addr)+" "+hex8(h.target)+" "+hex8(h.op)+
+        " "+kinds[h.kind]+" entry="+hex8(h.entry)+" literal="+hex8(h.literal)+" "+lookupWideContext(h.addr)+"\n";
+    out+="\nPOINTERS: address value context\n";
+    for(const auto &h:d.pointers)out+=hex8(h.addr)+" "+hex8(h.target)+" "+messageContext(h.addr)+"\n";
+    out+="\nNEARBY_VALUES: call address value instruction kind (1 literal,2 immediate,3 ADR,4 build)\n";
+    for(const auto &h:d.literals)out+=hex8(h.call)+" "+hex8(h.addr)+" "+hex8(h.value)+" "+hex8(h.op)+" "+std::to_string(h.kind)+"\n";
+    return out;
+}
+void lookupExport(MenuEntry*) {
+    if(!nameDiagnosticReady(false))return;
+    Keyboard kb("文字列関数の呼出元調査",std::vector<std::string>{"固定データのみ","固定＋戦闘RAM（船バトル中・推奨）"});
+    int mode=kb.Open();if(mode<0||mode>1)return;
+    if(!MessageBox("確認済み関数の呼出元と間接候補を調査します。\n数十秒以上かかる場合があります。\nゲームデータは変更しません。",DialogType::DialogYesNo)())return;
+    if(!nameDiagnosticReady(false))return;
+    std::string filename,path;
+    for(unsigned i=0;i<100;++i) {
+        char n[40];std::snprintf(n,sizeof(n),"tactic_lookup_%02u.txt",i);
+        filename=n;path="/luma/plugins/000400000005C300/"+filename;
+        int exists=File::Exists(path);
+        if(exists==0)break;
+        if(exists!=1){MessageBox("SDフォルダを確認できません。")();return;}
+        path.clear();
+    }
+    if(path.empty()){MessageBox("出力先が満杯です。")();return;}
+    ship::LookupReport report;ship::lookupCollect(messageMemory,report,mode==1);
+    if(!report.guard){MessageBox("関数または管理テーブルが実機確認値と不一致。診断中止。")();return;}
+    if(tableSave(path,lookupReportText(report,mode==1))) {
+        MessageBox msg("TXT保存成功\n"+filename+"\n直接 "+std::to_string(report.total[0])+
+            " / 二段目 "+std::to_string(report.total[1])+"\nポインタ "+std::to_string(report.ptrTotal)+
+            " / 未読 "+std::to_string(report.unread[0]+report.unread[1]));msg();
+    } else MessageBox("TXT保存失敗。途中ファイルが残る場合があります。")();
+}
+
 static std::string hex16(uint16_t v) {
     char buf[8]; std::snprintf(buf,sizeof(buf),"%04X",unsigned(v)); return std::string(buf);
 }
@@ -3202,7 +3375,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,3,1,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,3,2,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -3268,6 +3441,7 @@ int main(void) {
     *ability += new MenuEntry("作戦コード参照検索・TXT保存（読取のみ）",nullptr,tacticCodeExport);
     *ability += new MenuEntry("共通文字列番号・参照検索（読取のみ）",nullptr,messageTableExport);
     *ability += new MenuEntry("文字列管理テーブル・関数検索（読取のみ）",nullptr,descriptorExport);
+    *ability += new MenuEntry("文字列関数・呼出元検索（読取のみ）",nullptr,lookupExport);
     *crew += ability;
     MenuFolder *names=new MenuFolder("名前データ診断（読取のみ）");
     *names += new MenuEntry("3人の表示名を診断",nullptr,diagnoseNames);
