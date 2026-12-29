@@ -1581,6 +1581,106 @@ static void lookupCollect(NameReader &r,LookupReport &d,bool runtime) {
     }
 }
 
+// v0.3.4: local message IDs and two 32-bit fields at candidate base +18/+1C.
+constexpr U LOCAL_LOOKUP=0x0026AFDC;
+struct LocalHit {
+    U base,a,b;unsigned character,region,score;bool swapped,exact;
+    U words[24]{};uint32_t valid=0;
+};
+struct LocalRef {U address,base;unsigned character;};
+struct LocalChange {U base,address,oldValue,newValue;unsigned character;};
+struct LocalReport {
+    bool guard=false;
+    unsigned pages=0,unread=0,refPages=0,refUnread=0,refTotal=0,total[3][3]{},exact[3][3]{},changesTotal=0,compareUnread=0;
+    std::vector<LocalHit> hits;
+    std::vector<LocalRef> refs;
+    std::vector<LocalChange> changes;
+};
+static bool localGuard(NameReader &r) {
+    if(!lookupGuard(r))return false;
+    const U addresses[]={LOCAL_LOOKUP,LOCAL_LOOKUP+4,LOCAL_LOOKUP+8,LOCAL_LOOKUP+12,LOCAL_LOOKUP+16,LOCAL_LOOKUP+20,LOCAL_LOOKUP+24,LOCAL_LOOKUP+28,0x0026B440,0x0026B448,0x0026B44C,0x0026B468,0x0026B474,0x0026B47C};
+    const U values[]={0xE92D4010,0xE2804B02,0xE2844F95,0xE3A00000,0xEB011C7F,0xE5900004,0xE7900104,0xE8BD8010,0xE5970018,0xE6BF0070,0xEBFFFEE2,0xE597001C,0xE6BF0070,0xEBFFFED6};
+    for(unsigned i=0;i<sizeof(addresses)/sizeof(addresses[0]);++i){U v;if(!nativeWord(r,addresses[i],v)||v!=values[i])return false;}
+    return true;
+}
+static U localID(unsigned k,unsigned j){return msgIndex(k,j)-msgNumber(7);}
+static bool localMatch(U a,U b,unsigned &k,bool &swap) {
+    U x=a&0xFFFF,y=b&0xFFFF;
+    if(!x||x>0x20||!y||y>0x20)return false;
+    for(unsigned i=0;i<3;++i) {
+        if(x==localID(i,0)&&y==localID(i,1)){k=i;swap=false;return true;}
+        if(y==localID(i,0)&&x==localID(i,1)){k=i;swap=true;return true;}
+    }
+    return false;
+}
+static void localReadHit(NameReader &r,LocalHit &h) {
+    h.valid=0;h.score=h.exact?6:0;
+    // Window = base - 0x10 through base + 0x4C. Pair is words 10,11.
+    for(unsigned i=0;i<24;++i) {
+        U a=h.base-16+i*4,v;
+        if(!nativeWord(r,a,v))continue;
+        h.valid|=1u<<i;h.words[i]=v;
+        if(i==10||i==11)continue;
+        if(v==pairIds[h.character])h.score+=i==4?10:2;
+        if(v==pairNames[h.character])h.score+=12;
+    }
+}
+static void localAdd(NameReader &r,LocalReport &d,U a,U x,U y,unsigned region) {
+    unsigned k=0;bool swapped=false;if(!localMatch(x,y,k,swapped))return;
+    if(a<24)return;
+    ++d.total[region][k];
+    bool exact=x<=0xffff&&y<=0xffff;
+    if(exact)++d.exact[region][k];
+    LocalHit h{};h.base=a-24;h.a=x;h.b=y;h.character=k;h.region=region;h.swapped=swapped;h.exact=exact;
+    // Retain bounded samples per character/region; prefer exact, ID/name evidence.
+    localReadHit(r,h);
+    unsigned n=0;size_t weakest=d.hits.size();
+    for(size_t i=0;i<d.hits.size();++i)if(d.hits[i].character==k&&d.hits[i].region==region) {
+        ++n;if(weakest==d.hits.size()||d.hits[i].score<d.hits[weakest].score)weakest=i;
+    }
+    if(n<48)d.hits.push_back(h);
+    else if(weakest<d.hits.size()&&h.score>d.hits[weakest].score)d.hits[weakest]=h;
+}
+static void localCollect(NameReader &r,LocalReport &d) {
+    d=LocalReport{};if(!localGuard(r))return;d.guard=true;
+    const TextRange ranges[]={{0x003F7000,CODE_END},{0x08100000,0x08230000},{0x08400000,0x08600000}};
+    std::vector<uint8_t> buf(4096);
+    for(unsigned j=0;j<3;++j)for(U p=ranges[j].start;p<ranges[j].end;p+=4096) {
+        if(!r.read(p,buf.data(),4096)){++d.unread;continue;}++d.pages;
+        for(unsigned i=0;i<4096;i+=4) {
+            U a=p+i,x=name32(buf.data()+i),y;
+            U low=x&0xffff;if(!low||low>0x20)continue;
+            if(i+8<=4096)y=name32(buf.data()+i+4);
+            else if(a+8>ranges[j].end||!nativeWord(r,a+4,y))continue;
+            localAdd(r,d,a,x,y,j);
+        }
+    }
+    std::sort(d.hits.begin(),d.hits.end(),[](const LocalHit&a,const LocalHit&b){return a.base<b.base;});
+    if(d.hits.empty())return;
+    // Scan exact base pointers, not arbitrary pointer dereferences.
+    for(unsigned j=0;j<3;++j)for(U p=ranges[j].start;p<ranges[j].end;p+=4096) {
+        if(!r.read(p,buf.data(),4096)){++d.refUnread;continue;}++d.refPages;
+        for(unsigned i=0;i<4096;i+=4) {
+            U v=name32(buf.data()+i);
+            if(v<d.hits.front().base||v>d.hits.back().base)continue;
+            auto it=std::lower_bound(d.hits.begin(),d.hits.end(),v,[](const LocalHit&h,U a){return h.base<a;});
+            if(it==d.hits.end()||it->base!=v)continue;
+            ++d.refTotal;if(d.refs.size()<256)d.refs.push_back({p+i,v,it->character});
+        }
+    }
+}
+static void localCompare(NameReader &r,const LocalReport &before,LocalReport &current) {
+    // Recheck previous addresses even if a pair disappeared after a tactic change.
+    for(const auto &h:before.hits)for(unsigned i=0;i<24;++i) {
+        if(!(h.valid&(1u<<i)))continue;
+        U a=h.base-16+i*4,v;
+        if(!nativeWord(r,a,v)){++current.compareUnread;continue;}
+        if(v==h.words[i])continue;
+        ++current.changesTotal;
+        if(current.changes.size()<1024)current.changes.push_back({h.base,a,h.words[i],v,h.character});
+    }
+}
+
 struct NameHit { U address; uint16_t next; bool hasNext; };
 struct NameResults {
     std::vector<NameHit> hits[NAME_KEYS];
@@ -3262,6 +3362,66 @@ void lookupExport(MenuEntry*) {
     } else MessageBox("TXT保存失敗。途中ファイルが残る場合があります。")();
 }
 
+static ship::LocalReport localBefore;
+static TacticStamp localStamp{};
+static std::string localReportText(const ship::LocalReport &d,bool compare) {
+    std::string out="Slime MoriMori 3 JP v0.3.4 - local tactic message pair candidates\nTITLE=000400000005C300\nGUARD_OK=1 LOOKUP=0026AFDC BIAS=00000A54\n";
+    out+=compare?"MODE=AFTER\n":"MODE=BEFORE\n";
+    out+="FIELDS=base+18,base+1C (low16); candidates only, not AI verification\n";
+    out+="PAGES="+std::to_string(d.pages)+" UNREAD="+std::to_string(d.unread)+" REF_PAGES="+std::to_string(d.refPages)+
+         " REF_UNREAD="+std::to_string(d.refUnread)+" REF_TOTAL="+std::to_string(d.refTotal)+" REF_SAVED="+std::to_string(d.refs.size())+"\n";
+    out+="CHANGES_TOTAL="+std::to_string(d.changesTotal)+" CHANGES_SAVED="+std::to_string(d.changes.size())+
+         " COMPARE_UNREAD="+std::to_string(d.compareUnread)+"\n";
+    for(unsigned j=0;j<3;++j)for(unsigned k=0;k<3;++k)out+="REGION="+std::to_string(j)+" ID="+crewHex(ship::pairIds[k])+
+        " TOTAL="+std::to_string(d.total[j][k])+" EXACT="+std::to_string(d.exact[j][k])+"\n";
+    out+="\nPAIRS: character base raw+18 raw+1C region score swapped exact valid mask and 24 words from base-10\n";
+    for(const auto &h:d.hits) {
+        out+=crewHex(ship::pairIds[h.character])+" "+hex8(h.base)+" "+hex8(h.a)+" "+hex8(h.b)+" "+
+            std::to_string(h.region)+" score="+std::to_string(h.score)+" swapped="+std::to_string(h.swapped)+
+            " exact="+std::to_string(h.exact)+" valid="+hex8(h.valid);
+        for(unsigned i=0;i<24;++i)out+=" "+((h.valid&(1u<<i))?hex8(h.words[i]):"????????");
+        out+="\n";
+    }
+    out+="\nREFS: location candidate base character context\n";
+    for(const auto &h:d.refs)out+=hex8(h.address)+" "+hex8(h.base)+" "+crewHex(ship::pairIds[h.character])+" "+messageContext(h.address)+"\n";
+    out+="\nCHANGES: character previous base address old new\n";
+    for(const auto &h:d.changes)out+=crewHex(ship::pairIds[h.character])+" "+hex8(h.base)+" "+hex8(h.address)+" "+hex8(h.oldValue)+" "+hex8(h.newValue)+"\n";
+    return out;
+}
+static void localExport(bool compare) {
+    TacticStamp s{};
+    if(!battleTacticStamp(s))return;
+    for(unsigned k=0;k<3;++k)if(std::find(s.crew.id,s.crew.id+3,ship::pairIds[k])==s.crew.id+3) {
+        MessageBox("スライバ・ガメゴン・ゴーストの編成で実行してください。")();return;
+    }
+    if(compare&&(!localBefore.guard||!tacticSameStamp(localStamp,s))) {
+        MessageBox("同じ戦闘で先に変更前の記録を実行してください。")();return;
+    }
+    if(!MessageBox(compare?"変更後の作戦候補を比較します。\n読み取りのみ。":"変更前の作戦候補を記録します。\n読み取りのみ。",DialogType::DialogYesNo)())return;
+    if(!battleTacticStamp(s))return;
+    if(compare&&!tacticSameStamp(localStamp,s)){MessageBox("戦闘が変わりました。")();return;}
+    std::string filename,path;
+    for(unsigned i=0;i<100;++i) {
+        char n[40];std::snprintf(n,sizeof(n),"tactic_local_%02u.txt",i);
+        filename=n;path="/luma/plugins/000400000005C300/"+filename;
+        int exists=File::Exists(path);
+        if(exists==0)break;
+        if(exists!=1){MessageBox("SDフォルダを確認できません。")();return;}
+        path.clear();
+    }
+    if(path.empty()){MessageBox("出力先が満杯です。")();return;}
+    ship::LocalReport report;ship::localCollect(messageMemory,report);
+    if(!report.guard){MessageBox("作戦番号処理が確認値と不一致。診断中止。")();return;}
+    if(compare)ship::localCompare(messageMemory,localBefore,report);
+    if(!tableSave(path,localReportText(report,compare))){MessageBox("TXT保存失敗。")();return;}
+    if(!compare){localBefore=report;localStamp=s;}
+    MessageBox msg("TXT保存成功\n"+filename+"\n候補 "+std::to_string(report.hits.size())+
+        " / 参照 "+std::to_string(report.refTotal)+"\n変化 "+std::to_string(report.changesTotal)+
+        " / 未読 "+std::to_string(report.unread+report.refUnread+report.compareUnread));msg();
+}
+void localCapture(MenuEntry*){localExport(false);}
+void localAfter(MenuEntry*){localExport(true);}
+
 static std::string hex16(uint16_t v) {
     char buf[8]; std::snprintf(buf,sizeof(buf),"%04X",unsigned(v)); return std::string(buf);
 }
@@ -3376,7 +3536,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,3,3,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,3,4,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -3443,6 +3603,10 @@ int main(void) {
     *ability += new MenuEntry("共通文字列番号・参照検索（読取のみ）",nullptr,messageTableExport);
     *ability += new MenuEntry("文字列管理テーブル・関数検索（読取のみ）",nullptr,descriptorExport);
     *ability += new MenuEntry("文字列関数・呼出元検索（読取のみ）",nullptr,lookupExport);
+    MenuFolder *local=new MenuFolder("作戦番号ペア調査（読取のみ）");
+    *local += new MenuEntry("1：変更前を記録・TXT保存",nullptr,localCapture);
+    *local += new MenuEntry("2：作戦変更後に比較・TXT保存",nullptr,localAfter);
+    *ability += local;
     *crew += ability;
     MenuFolder *names=new MenuFolder("名前データ診断（読取のみ）");
     *names += new MenuEntry("3人の表示名を診断",nullptr,diagnoseNames);
