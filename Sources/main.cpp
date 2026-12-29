@@ -1313,6 +1313,157 @@ static void msgCollect(NameReader &r,MsgReport &d,bool runtime) {
     }
 }
 
+// v0.3.1: confirmed count/base layout, bounded descriptor and lookup analysis.
+// The instruction patterns are diagnostic evidence, not executable hooks.
+constexpr U DESC=0x004C4778, DESC_SECOND=0x004C4760, DESC_COUNT=0xFDA;
+struct DescRaw {U addr,value;};
+struct DescRef {U addr,target,literal,op,entry;unsigned kind;};
+struct DescUse {U origin,addr,op,base,field,value;unsigned kind;};
+struct DescCall {U addr,target,op;};
+struct DescReport {
+    bool guard=false;
+    unsigned pages=0,unread=0,tableRead=0,tableUnread=0,tablePointers=0,tableZero=0,rawTotal=0,refTotal=0,useTotal=0,callTotal=0,callUnread=0,indexed=0;
+    std::vector<DescRaw> layout,raw;
+    std::vector<DescRef> refs;
+    std::vector<DescUse> uses;
+    std::vector<DescCall> calls;
+    std::vector<U> entries;
+};
+static bool descGuard(NameReader &r) {
+    if(!msgGuard(r)||MSG_BASE+4*DESC_COUNT!=DESC_SECOND)return false;
+    U n,p,m,q;
+    return nativeWord(r,DESC,n)&&n==DESC_COUNT&&nativeWord(r,DESC+4,p)&&p==MSG_BASE&&
+           nativeWord(r,DESC+8,m)&&m==6&&nativeWord(r,DESC+12,q)&&q==DESC_SECOND;
+}
+static bool descTarget(U v) {
+    return v==MSG_BASE||v==DESC_SECOND||(!(v&3)&&v>=DESC&&v<=DESC+12);
+}
+static bool descField(U v) {
+    return !(v&3)&&v>=DESC&&v<=DESC+12;
+}
+static U descEntry(NameReader &r,U a) {
+    // Nearest plausible ARM prologue only; never claim an actual function boundary.
+    for(unsigned i=0;i<128&&a>=CODE_MIN+4*i;++i) {
+        U p=a-4*i,w;if(!nativeWord(r,p,w))break;
+        if((w&0xFFFF4000)==0xE92D4000)return p;
+        if(i&&((w&0x0FFFFFFF)==0x012FFF1E||(w&0xFFFF8000)==0xE8BD8000))break;
+    }
+    return 0;
+}
+static void descUse(DescReport &d,U origin,U a,U op,U base,U field,U value,unsigned kind) {
+    ++d.useTotal;if(kind==2)++d.indexed;
+    if(d.uses.size()<256)d.uses.push_back({origin,a,op,base,field,value,kind});
+}
+static void descFollow(NameReader &r,DescReport &d,U origin,U start,U target,unsigned reg) {
+    if(reg>=15)return;
+    U known[16]{};bool valid[16]{};
+    known[reg]=target;valid[reg]=true;
+    for(unsigned i=0;i<24;++i) {
+        U a=start+4*i,op;if(!codeAllowed(a,4)||a>=0x003F7000||!nativeWord(r,a,op))break;
+        unsigned cond=op>>28,rn=(op>>16)&15,rd=(op>>12)&15,rm=op&15;
+        if(cond==15||(op&0x0E000000)==0x0A000000||(op&0x0FFFFFF0)==0x012FFF10||(op&0x0FFFFFF0)==0x012FFF30)break;
+        // LDR Rt,[Rn,Rm,LSL #2], only with a known actual table base.
+        if((op&0x0FF00FF0)==0x07900100&&rd<15&&rn<15&&valid[rn]&&
+           (known[rn]==MSG_BASE||known[rn]==DESC_SECOND)) {
+            descUse(d,origin,a,op,known[rn],0,0,2);valid[rd]=false;continue;
+        }
+        // LDR Rt,[Rn,+/-imm], no writeback, word access.
+        if((op&0x0F700000)==0x05100000&&rd<15&&rn<15&&valid[rn]) {
+            U base=known[rn],at=(op&(1u<<23))?base+(op&0xFFF):base-(op&0xFFF),v=0;
+            bool read=descField(at)&&nativeWord(r,at,v);
+            if(read)descUse(d,origin,a,op,base,at,v,1);
+            else if(at>=MSG_BASE&&at<DESC_SECOND&&!(at&3))
+                descUse(d,origin,a,op,base,at,0,3);
+            valid[rd]=read&&cond==14;known[rd]=v;continue;
+        }
+        // MOV Rd,Rm (no shift), and ADD/SUB immediate without flags.
+        if((op&0x0FFF0FF0)==0x01A00000&&rd<15) {
+            bool ok=valid[rm]&&cond==14;U v=known[rm];valid[rd]=ok;known[rd]=v;continue;
+        }
+        U key=op&0x0FF00000;
+        if((key==0x02800000||key==0x02400000)&&rd<15&&rn<15&&valid[rn]&&cond==14) {
+            U v=codeArmImm(op);known[rd]=key==0x02800000?known[rn]+v:known[rn]-v;valid[rd]=true;continue;
+        }
+        // TST/TEQ/CMP/CMN (data-processing with S set) do not alter registers.
+        unsigned alu=(op>>21)&15;
+        if((op&0x0C000000)==0&&(op&(1u<<20))&&alu>=8&&alu<=11&&
+           ((op&(1u<<25))||!(op&0x10)))continue;
+        // Independent immediate word loads invalidate only their destination.
+        if((op&0x0F700000)==0x05100000&&rd<15&&rn<15){valid[rd]=false;continue;}
+        // Immediate MOV/MVN invalidates its destination, without affecting others.
+        if((key==0x03A00000||key==0x03E00000)&&rd<15){valid[rd]=false;continue;}
+        // Do not propagate through unrecognized control or multi-register operations.
+        if((op&0x0E000000)==0x08000000||rd==15)break;
+        // Unknown instructions could overwrite tracked registers; conservative stop.
+        break;
+    }
+}
+static void descAddRef(NameReader &r,DescReport &d,U a,U v,U lit,U op,unsigned kind,unsigned reg) {
+    if(!descTarget(v))return;
+    ++d.refTotal;
+    if(d.refs.size()>=192)return;
+    U entry=kind<3?descEntry(r,a):0;
+    d.refs.push_back({a,v,lit,op,entry,kind});
+    if(entry&&std::find(d.entries.begin(),d.entries.end(),entry)==d.entries.end())d.entries.push_back(entry);
+    if(kind<3&&(op>>28)==14)descFollow(r,d,a,a+(kind==2?8:4),v,reg);
+}
+static bool descBranch(U a,U op,U &target) {
+    if((op>>28)==15||(op&0x0F000000)!=0x0B000000)return false;
+    int64_t x=op&0xFFFFFF;if(x&0x800000)x-=0x1000000;
+    int64_t p=int64_t(a)+8+4*x;if(p<CODE_MIN||p>=0x003F7000)return false;
+    target=U(p);return true;
+}
+static void descCollect(NameReader &r,DescReport &d,bool runtime) {
+    d=DescReport{};if(!descGuard(r))return;d.guard=true;
+    // Capture just the management structure and its adjacent words, not all strings.
+    for(U a=DESC_SECOND;a<DESC+0x40;a+=4) {
+        U v;if(nativeWord(r,a,v))d.layout.push_back({a,v});
+    }
+    for(U a=MSG_BASE;a<DESC_SECOND;a+=4) {
+        U v;if(!nativeWord(r,a,v)){++d.tableUnread;continue;}
+        ++d.tableRead;if(!v)++d.tableZero;else if(codePoolPtr(v))++d.tablePointers;
+    }
+    const TextRange ranges[]={{CODE_MIN,CODE_END},{0x08100000,0x08230000},{0x08400000,0x08600000}};
+    std::vector<uint8_t> pbuf(4096);
+    for(unsigned j=0;j<(runtime?3u:1u);++j)for(U p=ranges[j].start;p<ranges[j].end;p+=4096) {
+        if(!r.read(p,pbuf.data(),4096)){++d.unread;continue;}++d.pages;
+        for(unsigned i=0;i<4096;i+=4) {
+            U a=p+i,op=name32(pbuf.data()+i),lit,v;
+            if(descTarget(op)){++d.rawTotal;if(d.raw.size()<256)d.raw.push_back({a,op});}
+            if(j||p>=0x003F7000)continue;
+            if(codeArmLiteral(op,a,lit)) {
+                bool ok=lit>=p&&lit+4<=p+4096;
+                if(ok)v=name32(pbuf.data()+lit-p);else ok=nativeWord(r,lit,v);
+                if(ok)descAddRef(r,d,a,v,lit,op,0,(op>>12)&15);
+            }
+            if(codeArmAdr(op,a,v))descAddRef(r,d,a,v,0,op,1,(op>>12)&15);
+            if(i+8<=4096&&codeArmBuild(op,name32(pbuf.data()+i+4),v))
+                descAddRef(r,d,a,v,0,op,2,(op>>12)&15);
+        }
+        if(j||p>=0x003F7000)continue;
+        for(unsigned i=0;i<4096;i+=2) {
+            U a=p+i,lit,v;uint16_t op=name16(pbuf.data()+i);
+            if(codeThumbLiteral(op,a,lit)) {
+                bool ok=lit>=p&&lit+4<=p+4096;
+                if(ok)v=name32(pbuf.data()+lit-p);else ok=nativeWord(r,lit,v);
+                if(ok)descAddRef(r,d,a,v,lit,op,3,0);
+            }
+            if(codeThumbAdr(op,a,v))descAddRef(r,d,a,v,0,op,4,0);
+        }
+    }
+    if(d.entries.empty())return;
+    std::sort(d.entries.begin(),d.entries.end());
+    for(U p=CODE_MIN;p<0x003F7000;p+=4096) {
+        if(!r.read(p,pbuf.data(),4096)){++d.callUnread;continue;}
+        for(unsigned i=0;i<4096;i+=4) {
+            U a=p+i,op=name32(pbuf.data()+i),v;
+            if(descBranch(a,op,v)&&std::binary_search(d.entries.begin(),d.entries.end(),v)) {
+                ++d.callTotal;if(d.calls.size()<256)d.calls.push_back({a,v,op});
+            }
+        }
+    }
+}
+
 struct NameHit { U address; uint16_t next; bool hasNext; };
 struct NameResults {
     std::vector<NameHit> hits[NAME_KEYS];
@@ -2883,6 +3034,60 @@ void messageTableExport(MenuEntry*) {
     } else MessageBox("TXT保存失敗。途中のファイルが残る場合があります。")();
 }
 
+// v0.3.1: separate export, keeps previous diagnostic menu available.
+static std::string descriptorReportText(const ship::DescReport &d,bool runtime) {
+    std::string out="Slime MoriMori 3 JP v0.3.1 - message descriptor references\nTITLE=000400000005C300\nMODE=";
+    out+=runtime?"STATIC_AND_RAM":"STATIC_ONLY";
+    out+="\nGUARD_OK=1 BASE=004C07F8 COUNT=00000FDA END=004C4760 DESCRIPTOR=004C4778\n";
+    out+="TABLE_READ="+std::to_string(d.tableRead)+" TABLE_UNREAD="+std::to_string(d.tableUnread)+
+         " POOL_POINTERS="+std::to_string(d.tablePointers)+" ZERO="+std::to_string(d.tableZero)+"\n";
+    out+="PAGES="+std::to_string(d.pages)+" UNREAD="+std::to_string(d.unread)+" CALL_UNREAD="+std::to_string(d.callUnread)+"\n";
+    out+="RAW_TOTAL="+std::to_string(d.rawTotal)+" RAW_SAVED="+std::to_string(d.raw.size())+
+         " REF_TOTAL="+std::to_string(d.refTotal)+" REF_SAVED="+std::to_string(d.refs.size())+
+         " USE_TOTAL="+std::to_string(d.useTotal)+" USE_SAVED="+std::to_string(d.uses.size())+
+         " INDEXED="+std::to_string(d.indexed)+" CALL_TOTAL="+std::to_string(d.callTotal)+
+         " CALL_SAVED="+std::to_string(d.calls.size())+"\n";
+    out+="ARM/Thumb decoding and nearest prologue/call matching are unverified candidates, not AI identification.\n";
+    out+="\nLAYOUT: address word\n";
+    for(const auto &h:d.layout)out+=hex8(h.addr)+" "+hex8(h.value)+"\n";
+    out+="\nRAW: address value context\n";
+    for(const auto &h:d.raw)out+=hex8(h.addr)+" "+hex8(h.value)+" "+messageContext(h.addr)+"\n";
+    out+="\nREF: address target literal instruction kind entry_candidate context\n";
+    const char *kinds[]={"ARM_LITERAL","ARM_ADR","ARM_BUILD","THUMB_LITERAL","THUMB_ADR"};
+    for(const auto &h:d.refs)out+=hex8(h.addr)+" "+hex8(h.target)+" "+hex8(h.literal)+" "+hex8(h.op)+" "+
+        kinds[h.kind]+" entry="+hex8(h.entry)+" "+messageContext(h.addr)+"\n";
+    out+="\nUSE: origin address instruction base field value kind (1 descriptor field; 2 indexed lookup; 3 fixed table word)\n";
+    for(const auto &h:d.uses)out+=hex8(h.origin)+" "+hex8(h.addr)+" "+hex8(h.op)+" "+hex8(h.base)+" "+
+        hex8(h.field)+" "+hex8(h.value)+" kind="+std::to_string(h.kind)+" "+messageContext(h.addr)+"\n";
+    out+="\nCALL: branch address entry_candidate instruction context\n";
+    for(const auto &h:d.calls)out+=hex8(h.addr)+" "+hex8(h.target)+" "+hex8(h.op)+" "+messageContext(h.addr)+"\n";
+    return out;
+}
+void descriptorExport(MenuEntry*) {
+    if(!nameDiagnosticReady(false))return;
+    Keyboard kb("文字列管理テーブル調査",std::vector<std::string>{"固定データのみ","固定＋戦闘RAM（船バトル中・推奨）"});
+    int mode=kb.Open();if(mode<0||mode>1)return;
+    if(!MessageBox("管理テーブル参照と関数候補を読み取ります。\n数十秒以上かかる場合があります。\nゲームデータは変更しません。",DialogType::DialogYesNo)())return;
+    if(!nameDiagnosticReady(false))return;
+    std::string filename,path;
+    for(unsigned i=0;i<100;++i) {
+        char n[40];std::snprintf(n,sizeof(n),"tactic_descriptor_%02u.txt",i);
+        filename=n;path="/luma/plugins/000400000005C300/"+filename;
+        int exists=File::Exists(path);
+        if(exists==0)break;
+        if(exists!=1){MessageBox("SDフォルダを確認できません。")();return;}
+        path.clear();
+    }
+    if(path.empty()){MessageBox("出力先が満杯です。")();return;}
+    ship::DescReport report;ship::descCollect(messageMemory,report,mode==1);
+    if(!report.guard){MessageBox("管理テーブルが実機確認値と不一致。診断中止。")();return;}
+    if(tableSave(path,descriptorReportText(report,mode==1))) {
+        MessageBox msg("TXT保存成功\n"+filename+"\n参照 "+std::to_string(report.refTotal)+
+            " / 索引 "+std::to_string(report.indexed)+"\n呼出 "+std::to_string(report.callTotal)+
+            " / 未読 "+std::to_string(report.unread+report.callUnread+report.tableUnread));msg();
+    } else MessageBox("TXT保存失敗。途中ファイルが残る場合があります。")();
+}
+
 static std::string hex16(uint16_t v) {
     char buf[8]; std::snprintf(buf,sizeof(buf),"%04X",unsigned(v)); return std::string(buf);
 }
@@ -2997,7 +3202,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,3,0,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,3,1,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -3062,6 +3267,7 @@ int main(void) {
     *ability += new MenuEntry("3キャラ作戦ペア検索・TXT保存（読取のみ）",nullptr,tacticPairExport);
     *ability += new MenuEntry("作戦コード参照検索・TXT保存（読取のみ）",nullptr,tacticCodeExport);
     *ability += new MenuEntry("共通文字列番号・参照検索（読取のみ）",nullptr,messageTableExport);
+    *ability += new MenuEntry("文字列管理テーブル・関数検索（読取のみ）",nullptr,descriptorExport);
     *crew += ability;
     MenuFolder *names=new MenuFolder("名前データ診断（読取のみ）");
     *names += new MenuEntry("3人の表示名を診断",nullptr,diagnoseNames);
