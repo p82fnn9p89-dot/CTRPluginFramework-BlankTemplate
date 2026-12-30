@@ -4304,12 +4304,22 @@ struct AmmoSample {
 };
 struct AmmoTrace {
     bool active=false;
-    U tick=0,root=0,q=0,first=0,skipped=0,stopReason=0;
+    U tick=0,root=0,q=0,first=0,skipped=0,stopReason=0,totalTracks=0,evicted=0;
     ship::ReflectSnapshot battle;
-    U baseline[2][32]={},sampleCount[2]={};
+    U baseline[2][32]={},sampleCount[2]={},previous[2][32]={};
     std::vector<AmmoTrack> tracks;
     std::vector<AmmoSample> samples;
 };
+// Retain complete groups of at most 12 samples for the latest 40 launches.
+static void ammoTraceMakeRoom(AmmoTrace &t){
+    if(t.tracks.size()<40)return;
+    const AmmoTrack old=t.tracks.front();
+    t.samples.erase(std::remove_if(t.samples.begin(),t.samples.end(),[&](const AmmoSample &s){
+        return s.ptr==old.ptr&&s.born==old.born&&s.side==old.side;
+    }),t.samples.end());
+    t.tracks.erase(t.tracks.begin());
+    ++t.evicted;
+}
 static AmmoTrace ammoTrace;
 static MenuEntry *ammoRunner=nullptr;
 static void ammoTraceStop() {
@@ -4323,7 +4333,7 @@ static bool ammoTracePair(ship::ReflectSnapshot &snap,U &root,U &q) {
 void ammoTraceStart(MenuEntry*) {
     if(!nameDiagnosticReady(false)||!specialCodeGuard()||!ammoRunner)return;
     if(ammoTrace.active){MessageBox("記録中です。先に保存してください。")();return;}
-    if(!MessageBox("弾が出る前に開始し、メニューを閉じて待ってください。\n味方の弾の出始めを最大40個・1800フレーム記録します。\nゲームデータ変更なし。開始しますか？",DialogType::DialogYesNo)())return;
+    if(!MessageBox("弾が出る前に開始し、メニューを閉じて待ってください。\n味方の弾の出始めを直近40個分、終了まで記録します。\n古い記録は自動更新されます。\nゲームデータ変更なし。開始しますか？",DialogType::DialogYesNo)())return;
     if(!nameDiagnosticReady(false))return;
     AmmoTrace t;
     if(!ammoTracePair(t.battle,t.root,t.q)||
@@ -4331,6 +4341,7 @@ void ammoTraceStart(MenuEntry*) {
        !ammoRead(t.battle.side[1],t.baseline[1],0x80)){
         MessageBox("船バトルの弾一覧を確認できません。")();return;
     }
+    std::memcpy(t.previous,t.baseline,sizeof(t.previous));
     t.tracks.reserve(40);t.samples.reserve(480);
     ammoTrace=std::move(t);ammoTrace.active=true;ammoRunner->Enable();
     MessageBox("弾の記録：開始\nメニューを閉じて弾が供給されるまで待ってください。")();
@@ -4358,10 +4369,13 @@ void ammoTraceRun(MenuEntry *e) {
                 return a.ptr==p&&a.side==side&&a.seen+1>=t.tick;
             });
             if(found==t.tracks.end()){
-                if(t.tracks.size()>=40)continue;
+                // An evicted but still-live object must not be counted again.
+                if(std::find(t.previous[side],t.previous[side]+32,p)!=t.previous[side]+32)continue;
+                ammoTraceMakeRoom(t);
                 U table=0;ammoRead(p,&table,4);
                 t.tracks.push_back({p,side,slot,t.tick,table,t.tick,ammoBoostTraceStatus()});
                 found=t.tracks.end()-1;
+                ++t.totalTracks;
                 if(side==0&&!t.first)t.first=t.tick;
             }else{
                 if(found->seen==t.tick)continue;
@@ -4379,11 +4393,9 @@ void ammoTraceRun(MenuEntry *e) {
             if(!sample.wordCount)++t.skipped;
             t.samples.push_back(sample);++t.sampleCount[side];
         }
+        std::memcpy(t.previous[side],slots,sizeof(slots));
     }
-    if(t.tick>=1800||t.samples.size()>=480||
-       (t.tracks.size()>=40&&t.tick>=t.tracks.back().born+12)){
-        t.stopReason=3;ammoTraceStop();
-    }
+    // No short time/quantity limit; existing battle/permission guards still stop the trace.
 }
 void ammoTraceSave(MenuEntry*) {
     if(!nameDiagnosticReady(false))return;
@@ -4397,9 +4409,10 @@ void ammoTraceSave(MenuEntry*) {
         if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.5.4 launch coverage trace (read only)\n";
+    std::string out="Slime MoriMori 3 JP v0.5.5 rolling launch coverage trace (read only)\n";
     out+="TICKS="+std::to_string(t.tick)+" FIRST_PLAYER="+std::to_string(t.first)+
         " SAMPLES="+std::to_string(t.samples.size())+" SKIPPED="+std::to_string(t.skipped)+
+        " TOTAL_TRACKS="+std::to_string(t.totalTracks)+" EVICTED="+std::to_string(t.evicted)+
         " STOP="+std::to_string(t.stopReason)+" BOOST_AT_SAVE="+std::to_string(ammoBoostTraceStatus())+
         " BOOST_COUNT="+std::to_string(ammoBoostTraceCount())+"\n";
     std::vector<U> tables,contexts;
@@ -4449,7 +4462,7 @@ void ammoTraceSave(MenuEntry*) {
     }
     out+="UNREAD_CODE_WORDS="+std::to_string(unread)+"\n";
     if(!tableSave(path,out)){MessageBox("TXT保存失敗。記録は保持しています。")();return;}
-    MessageBox("TXT保存成功\n"+filename+"\n弾候補："+std::to_string(t.tracks.size())+" / 記録："+std::to_string(t.samples.size()))();
+    MessageBox("TXT保存成功\n"+filename+"\n直近："+std::to_string(t.tracks.size())+" / 累計："+std::to_string(t.totalTracks))();
 }
 
 // v0.5.3: trial +0x1F0 vertical velocity candidate, not the recomputed +0x60 delta.
