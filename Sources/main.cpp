@@ -2174,7 +2174,10 @@ static ReflectRead reflectRead(Memory &m,U root,ReflectSnapshot &s,bool allowZer
     if(!reflectRam(root,12)||!eq(m,SHIP_PARTS,SPECIAL_PARTS)||
        !m.read(root+4,s.side[0])||!m.read(root+8,s.side[1])||
        !reflectRam(s.side[0],0x140)||!reflectRam(s.side[1],0x140)||
-       s.side[1]!=s.side[0]+0x150)return ReflectInvalid;
+       // v0.6.2: separate allocations (challenge log: +0x270).
+       // Both ranges must be distinct and non-overlapping. Actual side
+       // identity is validated by the ship flags, HP and queue pointers.
+       !(uint64_t(s.side[0])+0x140<=s.side[1]||uint64_t(s.side[1])+0x140<=s.side[0]))return ReflectInvalid;
     bool sync=true;
     for(unsigned i=0;i<2;++i) {
         U base=i?SHIP_ENEMY:SHIP_PLAYER,peer=i?SHIP_PLAYER:SHIP_ENEMY;
@@ -4966,7 +4969,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,6,1,"Ship Stats JP - test (v0.6.1)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,6,2,"Ship Stats JP - test (v0.6.2)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
