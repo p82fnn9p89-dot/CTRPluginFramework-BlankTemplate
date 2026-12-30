@@ -4302,6 +4302,11 @@ struct AmmoSample {
     U words[128]; // 0x200: includes confirmed vertical velocity and gravity candidates
     U wordCount;
 };
+// Compact full-flight sample. Keep the initial raw snapshot separately.
+struct AmmoFlight {
+    U tick,born,ptr,side,slot,valid;
+    U data[14];
+};
 struct AmmoTrace {
     bool active=false;
     U tick=0,root=0,q=0,first=0,skipped=0,stopReason=0,totalTracks=0,evicted=0;
@@ -4309,6 +4314,7 @@ struct AmmoTrace {
     U baseline[2][32]={},sampleCount[2]={},previous[2][32]={};
     std::vector<AmmoTrack> tracks;
     std::vector<AmmoSample> samples;
+    std::vector<AmmoFlight> flights;
 };
 // Retain complete groups of at most 12 samples for the latest 40 launches.
 static void ammoTraceMakeRoom(AmmoTrace &t){
@@ -4317,6 +4323,9 @@ static void ammoTraceMakeRoom(AmmoTrace &t){
     t.samples.erase(std::remove_if(t.samples.begin(),t.samples.end(),[&](const AmmoSample &s){
         return s.ptr==old.ptr&&s.born==old.born&&s.side==old.side;
     }),t.samples.end());
+    t.flights.erase(std::remove_if(t.flights.begin(),t.flights.end(),[&](const AmmoFlight &f){
+        return f.ptr==old.ptr&&f.born==old.born&&f.side==old.side;
+    }),t.flights.end());
     t.tracks.erase(t.tracks.begin());
     ++t.evicted;
 }
@@ -4333,7 +4342,7 @@ static bool ammoTracePair(ship::ReflectSnapshot &snap,U &root,U &q) {
 void ammoTraceStart(MenuEntry*) {
     if(!nameDiagnosticReady(false)||!specialCodeGuard()||!ammoRunner)return;
     if(ammoTrace.active){MessageBox("記録中です。先に保存してください。")();return;}
-    if(!MessageBox("弾が出る前に開始し、メニューを閉じて待ってください。\n味方の弾の出始めを直近40個分、終了まで記録します。\n古い記録は自動更新されます。\nゲームデータ変更なし。開始しますか？",DialogType::DialogYesNo)())return;
+    if(!MessageBox("弾が出る前に開始し、メニューを閉じて待ってください。\n味方の弾を直近40個分、1発につき最大60フレーム記録します。\n古い記録は自動更新されます。\nゲームデータ変更なし。開始しますか？",DialogType::DialogYesNo)())return;
     if(!nameDiagnosticReady(false))return;
     AmmoTrace t;
     if(!ammoTracePair(t.battle,t.root,t.q)||
@@ -4342,7 +4351,7 @@ void ammoTraceStart(MenuEntry*) {
         MessageBox("船バトルの弾一覧を確認できません。")();return;
     }
     std::memcpy(t.previous,t.baseline,sizeof(t.previous));
-    t.tracks.reserve(40);t.samples.reserve(480);
+    t.tracks.reserve(40);t.samples.reserve(480);t.flights.reserve(2400);
     ammoTrace=std::move(t);ammoTrace.active=true;ammoRunner->Enable();
     MessageBox("弾の記録：開始\nメニューを閉じて弾が供給されるまで待ってください。")();
 }
@@ -4382,7 +4391,7 @@ void ammoTraceRun(MenuEntry *e) {
                 found->seen=t.tick;
             }
             U elapsed=t.tick-found->born;
-            if(elapsed>=12||t.samples.size()>=480)continue;
+            if(elapsed>=60||t.flights.size()>=2400)continue;
             AmmoSample sample={};sample.tick=t.tick;sample.ptr=p;sample.side=side;sample.slot=slot;
             sample.born=found->born;sample.boostStatus=ammoBoostTraceStatus();sample.boostCount=ammoBoostTraceCount();
             U table=0;
@@ -4390,8 +4399,17 @@ void ammoTraceRun(MenuEntry *e) {
                 if(!found->table)found->table=table;
                 if(table==found->table&&ammoRead(p,sample.words,sizeof(sample.words))&&sample.words[0]==table)sample.wordCount=128;
             }
-            if(!sample.wordCount)++t.skipped;
-            t.samples.push_back(sample);++t.sampleCount[side];
+            // The first twelve frames retain full raw words. The complete
+            // trajectory uses a bounded compact log and is read-only.
+            AmmoFlight flight={};flight.tick=t.tick;flight.born=found->born;
+            flight.ptr=p;flight.side=side;flight.slot=slot;flight.valid=sample.wordCount?1:0;
+            const U offsets[]={0x0C,0x10,0x14,0x3C,0x60,0x1F0,0xF4,0xF8,0x24,0xA8,0x1B0,0x1F4,0x1F8,0xF0};
+            if(flight.valid)for(U j=0;j<14;++j)flight.data[j]=sample.words[offsets[j]/4];
+            t.flights.push_back(flight);
+            if(elapsed<12&&t.samples.size()<480){
+                if(!sample.wordCount)++t.skipped;
+                t.samples.push_back(sample);++t.sampleCount[side];
+            }
         }
         std::memcpy(t.previous[side],slots,sizeof(slots));
     }
@@ -4409,17 +4427,18 @@ void ammoTraceSave(MenuEntry*) {
         if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.5.5 rolling launch coverage trace (read only)\n";
+    std::string out="Slime MoriMori 3 JP v0.5.6 rolling full-flight trace (read only)\n";
     out+="TICKS="+std::to_string(t.tick)+" FIRST_PLAYER="+std::to_string(t.first)+
         " SAMPLES="+std::to_string(t.samples.size())+" SKIPPED="+std::to_string(t.skipped)+
         " TOTAL_TRACKS="+std::to_string(t.totalTracks)+" EVICTED="+std::to_string(t.evicted)+
+        " FLIGHTS="+std::to_string(t.flights.size())+
         " STOP="+std::to_string(t.stopReason)+" BOOST_AT_SAVE="+std::to_string(ammoBoostTraceStatus())+
         " BOOST_COUNT="+std::to_string(ammoBoostTraceCount())+"\n";
     std::vector<U> tables,contexts;
     for(const auto &a:t.tracks){
         out+="TRACK PTR="+hex8(a.ptr)+" SIDE="+std::to_string(a.side)+" SLOT="+std::to_string(a.slot)+
              " BORN="+std::to_string(a.born)+" TABLE="+hex8(a.table)+
-             " BOOST_AT_BIRTH="+std::to_string(a.boostAtBirth)+"\n";
+             " BOOST_AT_BIRTH="+std::to_string(a.boostAtBirth)+" LAST_SEEN="+std::to_string(a.seen)+"\n";
         if(a.table>=0x00400000&&a.table<=0x004B6FC0&&!(a.table&3)&&tables.size()<16&&
             std::find(tables.begin(),tables.end(),a.table)==tables.end())tables.push_back(a.table);
     }
@@ -4431,6 +4450,13 @@ void ammoTraceSave(MenuEntry*) {
             out+=hex8(a.ptr+n*4)+":";
             for(U j=0;j<4;++j)out+=" "+hex8(a.words[n+j]);out+="\n";
         }
+    }
+    out+="\nFLIGHT_FIELDS=X Y Z VX DY VY STATE PREV_STATE DIR_X A8 FLAGS VY_OTHER GRAVITY STATE_TABLE\n";
+    for(const auto &f:t.flights){
+        out+="FLIGHT TICK="+std::to_string(f.tick)+" PTR="+hex8(f.ptr)+" BORN="+std::to_string(f.born)+
+            " SLOT="+std::to_string(f.slot)+" VALID="+std::to_string(f.valid);
+        if(f.valid)for(U v:f.data)out+=" "+hex8(v);
+        out+="\n";
     }
     unsigned unread=0;
     for(U v:tables){
