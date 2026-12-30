@@ -2259,6 +2259,21 @@ struct ReflectTrial {
         return true;
     }
 };
+// v0.5.0: verified *first movement frame* of the two friendly dispenser
+// launches in ammo_trace_00. Restrict to that class, state, spawn coordinates
+// and matching current/previous position, direction and horizontal speed.
+static bool ammoLaunchMatch(const U *w) {
+    auto near=[](U v,float n,float tol){float f=number(v);return std::isfinite(f)&&std::fabs(f-n)<=tol;};
+    return w[0]==0x00447FA0&&w[1]==0x004B7394&&w[2]==0x00424B7C&&
+        w[0xF0/4]==0x0044CCCC&&w[0xF4/4]==0x24&&w[0xF8/4]==0x2E&&
+        near(w[0x0C/4],0.40f,0.015f)&&near(w[0x10/4],2.0f,0.015f)&&
+        (near(w[0x14/4],5.5f,0.10f)||near(w[0x14/4],8.5f,0.10f))&&
+        near(w[0x18/4],0.25f,0.015f)&&near(w[0x1C/4],1.8f,0.015f)&&
+        w[0x14/4]==w[0x20/4]&&w[0x24/4]==0x3F800000&&
+        w[0x28/4]==0&&w[0x2C/4]==0&&w[0x3C/4]==0x3E19999A&&
+        near(w[0x60/4],0.20f,0.015f);
+}
+
 }
 #ifndef SHIP_HOST_TEST
 using namespace CTRPluginFramework;
@@ -4409,6 +4424,92 @@ void ammoTraceSave(MenuEntry*) {
     MessageBox("TXT保存成功\n"+filename+"\n弾候補："+std::to_string(t.tracks.size())+" / 記録："+std::to_string(t.samples.size()))();
 }
 
+// One guarded horizontal-speed write, on the first movement frame only.
+struct AmmoBoost {
+    bool active=false,fault=false;
+    U root=0,q=0,count=0,last=0;
+    U base[32]={};
+    ship::ReflectSnapshot battle;
+};
+static AmmoBoost ammoBoost;
+static U ammoSpeed100=40; // trial 0.40, configurable 0.20 to 0.50
+static MenuEntry *ammoBoostRunner=nullptr;
+static void ammoBoostStop(bool bad=false){
+    ammoBoost.active=false;ammoBoost.fault=bad;
+    if(ammoBoostRunner)ammoBoostRunner->Disable();
+}
+static bool ammoBoostGuard() {
+    U v=0;
+    return specialCodeGuard()&&
+       ship::nativeWord(codeMemory,0x003A67EC,v)&&v==0xE59F1004&&
+       ship::nativeWord(codeMemory,0x003A67F8,v)&&v==0x00447FA0&&
+       ship::nativeWord(codeMemory,0x00447FA4,v)&&v==0x003A67FC&&
+       ship::nativeWord(codeMemory,0x00447FB8,v)&&v==0x003A67BC;
+}
+void ammoBoostSpeed(MenuEntry*) {
+    if(ammoBoost.active){MessageBox("先に弾の飛距離試作をOFFにしてください。")();return;}
+    Keyboard kb("弾の横速度 ×100（20～50）\n通常15 / 推奨の試作40");
+    kb.IsHexadecimal(false);U value=ammoSpeed100;
+    if(kb.Open(value,ammoSpeed100)!=0)return;
+    if(value<20||value>50){MessageBox("20～50を入力してください。")();return;}
+    ammoSpeed100=value;
+}
+void ammoBoostToggle(MenuEntry*) {
+    if(ammoBoost.active){ammoBoostStop();MessageBox("弾の飛距離試作：OFF\n飛行中の弾は変更された速度のままです。")();return;}
+    if(!nameDiagnosticReady(false)||!ammoBoostRunner||!ammoBoostGuard()){
+        MessageBox("確認済み命令または実行環境と不一致。")();return;
+    }
+    if(!MessageBox("今回の戦闘のみ。\n敵専用船の確認済み弾が供給された直後に、横速度を15から"+
+       std::to_string(ammoSpeed100)+"（×100）へ変更します。\nセーブせず試しますか？",DialogType::DialogYesNo)())return;
+    if(!nameDiagnosticReady(false)||!ammoBoostGuard())return;
+    AmmoBoost t;
+    if(!ammoTracePair(t.battle,t.root,t.q)||!ammoRead(t.battle.side[0],t.base,0x80)){
+        MessageBox("敵専用船での船バトル中に開始してください。")();return;
+    }
+    ammoBoost=t;ammoBoost.active=true;ammoBoostRunner->Enable();
+    MessageBox("弾の飛距離試作：ON\n弾の供給まで待ってください。")();
+}
+void ammoBoostReport(MenuEntry*) {
+    auto &t=ammoBoost;
+    std::string msg=t.active?"弾の飛距離試作：ON":"弾の飛距離試作：OFF";
+    if(t.fault)msg+="\n書込確認失敗で停止。再起動推奨。";
+    msg+="\n速度（×100）："+std::to_string(ammoSpeed100)+
+        "\n変更した弾の数："+std::to_string(t.count)+"\n最後の弾："+hex8(t.last);
+    MessageBox box(msg);box();
+}
+void ammoBoostRun(MenuEntry *e) {
+    auto &t=ammoBoost;
+    if(!t.active){e->Disable();return;}
+    if(Process::IsPaused())return;
+    ship::ReflectSnapshot snap;U root=0,q=0;
+    if(!ammoTracePair(snap,root,q)||root!=t.root||q!=t.q||!ship::reflectSameBattle(t.battle,snap)){
+        ammoBoostStop();return;
+    }
+    U slots[32]={};
+    if(!ammoRead(snap.side[0],slots,sizeof(slots))){ammoBoostStop();return;}
+    for(U i=0;i<32;++i){
+        U p=slots[i];if(!p)continue;
+        bool old=false;for(U orig:t.base)if(orig==p){old=true;break;}if(old)continue;
+        U w[64]={};
+        if(!ammoRead(p,w,sizeof(w))||!ship::ammoLaunchMatch(w))continue;
+        // Live pointer, first-step pattern and permission are checked again.
+        U current=0,now=0,nq=0;
+        if(Process::IsPaused()||!reflectRoots(now,nq)||now!=root||nq!=q||
+           !ammoRead(snap.side[0]+4*i,&current,4)||current!=p||
+           !ammoRead(p,w,sizeof(w))||!ship::ammoLaunchMatch(w))continue;
+        const U a=p+0x3C,value=ship::bits(float(ammoSpeed100)/100.0f);
+        MemInfo info;PageInfo page;
+        if(R_FAILED(svcQueryMemory(&info,&page,a))||
+           (static_cast<U>(info.perm)&(MEMPERM_READ|MEMPERM_WRITE))!=(MEMPERM_READ|MEMPERM_WRITE)||
+           a<info.base_addr||uint64_t(a)+4>uint64_t(info.base_addr)+info.size||
+           !ammoRead(a,&current,4)||current!=0x3E19999A){ammoBoostStop(true);return;}
+        if(!Process::Write32(a,value)||!ammoRead(a,&current,4)||current!=value){
+            ammoBoostStop(true);return;
+        }
+        ++t.count;t.last=p;
+    }
+}
+
 static std::string hex16(uint16_t v) {
     char buf[8]; std::snprintf(buf,sizeof(buf),"%04X",unsigned(v)); return std::string(buf);
 }
@@ -4523,7 +4624,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,4,9,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,5,0,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -4549,6 +4650,11 @@ int main(void) {
     *enemyShip += new MenuEntry("弾の軌道：記録を終了・TXT保存",nullptr,ammoTraceSave);
     ammoRunner=new MenuEntry("弾の軌道記録処理（操作不要）",ammoTraceRun);
     *enemyShip += ammoRunner;
+    *enemyShip += new MenuEntry("弾の飛距離：速度設定（試作）",nullptr,ammoBoostSpeed);
+    *enemyShip += new MenuEntry("弾の飛距離 ON/OFF（試作）",nullptr,ammoBoostToggle);
+    *enemyShip += new MenuEntry("弾の飛距離：動作状況",nullptr,ammoBoostReport);
+    ammoBoostRunner=new MenuEntry("弾の飛距離自動処理（操作不要）",ammoBoostRun);
+    *enemyShip += ammoBoostRunner;
     *enemyShip += new MenuEntry("反撃能力 ON/OFF（戦闘中の試作）",nullptr,reflectToggle);
     *enemyShip += new MenuEntry("反撃能力の動作状況",nullptr,reflectReport);
     reflectRunner=new MenuEntry("反撃自動処理（操作不要）",reflectRun);
@@ -4626,9 +4732,11 @@ int main(void) {
     engine.arm(false);
     reflectTrial.stop();
     ammoTraceStop();
+    ammoBoostStop();
     delete m;
     reflectRunner=nullptr;
     ammoRunner=nullptr;
+    ammoBoostRunner=nullptr;
     runner=nullptr;
     return 0;
 }
