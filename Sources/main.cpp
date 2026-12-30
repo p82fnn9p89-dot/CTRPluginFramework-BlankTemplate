@@ -4424,7 +4424,7 @@ void ammoTraceSave(MenuEntry*) {
     MessageBox("TXT保存成功\n"+filename+"\n弾候補："+std::to_string(t.tracks.size())+" / 記録："+std::to_string(t.samples.size()))();
 }
 
-// One guarded horizontal-speed write, on the first movement frame only.
+// v0.5.1: adjust horizontal and vertical velocity at the verified first movement frame.
 struct AmmoBoost {
     bool active=false,fault=false;
     U root=0,q=0,count=0,last=0;
@@ -4432,7 +4432,8 @@ struct AmmoBoost {
     ship::ReflectSnapshot battle;
 };
 static AmmoBoost ammoBoost;
-static U ammoSpeed100=40; // trial 0.40, configurable 0.20 to 0.50
+static U ammoSpeed100=40; // horizontal 0.20 to 0.50
+static U ammoVertical100=35; // vertical at first movement frame: 0.20 to 0.50
 static MenuEntry *ammoBoostRunner=nullptr;
 static void ammoBoostStop(bool bad=false){
     ammoBoost.active=false;ammoBoost.fault=bad;
@@ -4448,19 +4449,28 @@ static bool ammoBoostGuard() {
 }
 void ammoBoostSpeed(MenuEntry*) {
     if(ammoBoost.active){MessageBox("先に弾の飛距離試作をOFFにしてください。")();return;}
-    Keyboard kb("弾の横速度 ×100（20～50）\n通常15 / 推奨の試作40");
+    Keyboard kb("弾の横速度 ×100（20～50）\n通常15 / 試作40");
     kb.IsHexadecimal(false);U value=ammoSpeed100;
     if(kb.Open(value,ammoSpeed100)!=0)return;
     if(value<20||value>50){MessageBox("20～50を入力してください。")();return;}
     ammoSpeed100=value;
+}
+void ammoBoostVertical(MenuEntry*) {
+    if(ammoBoost.active){MessageBox("先に弾の飛距離試作をOFFにしてください。")();return;}
+    Keyboard kb("弾の縦初速 ×100（20～50）\n通常20 / 試作35");
+    kb.IsHexadecimal(false);U value=ammoVertical100;
+    if(kb.Open(value,ammoVertical100)!=0)return;
+    if(value<20||value>50){MessageBox("20～50を入力してください。")();return;}
+    ammoVertical100=value;
 }
 void ammoBoostToggle(MenuEntry*) {
     if(ammoBoost.active){ammoBoostStop();MessageBox("弾の飛距離試作：OFF\n飛行中の弾は変更された速度のままです。")();return;}
     if(!nameDiagnosticReady(false)||!ammoBoostRunner||!ammoBoostGuard()){
         MessageBox("確認済み命令または実行環境と不一致。")();return;
     }
-    if(!MessageBox("今回の戦闘のみ。\n敵専用船の確認済み弾が供給された直後に、横速度を15から"+
-       std::to_string(ammoSpeed100)+"（×100）へ変更します。\nセーブせず試しますか？",DialogType::DialogYesNo)())return;
+    if(!MessageBox("今回の戦闘のみ。\n敵専用船の確認済み弾の速度を変更します。\n横速度："+ 
+       std::to_string(ammoSpeed100)+" / 縦初速："+std::to_string(ammoVertical100)+
+       "（×100）\nセーブせず試しますか？",DialogType::DialogYesNo)())return;
     if(!nameDiagnosticReady(false)||!ammoBoostGuard())return;
     AmmoBoost t;
     if(!ammoTracePair(t.battle,t.root,t.q)||!ammoRead(t.battle.side[0],t.base,0x80)){
@@ -4473,7 +4483,8 @@ void ammoBoostReport(MenuEntry*) {
     auto &t=ammoBoost;
     std::string msg=t.active?"弾の飛距離試作：ON":"弾の飛距離試作：OFF";
     if(t.fault)msg+="\n書込確認失敗で停止。再起動推奨。";
-    msg+="\n速度（×100）："+std::to_string(ammoSpeed100)+
+    msg+="\n横速度（×100）："+std::to_string(ammoSpeed100)+
+        "\n縦初速（×100）："+std::to_string(ammoVertical100)+
         "\n変更した弾の数："+std::to_string(t.count)+"\n最後の弾："+hex8(t.last);
     MessageBox box(msg);box();
 }
@@ -4497,13 +4508,23 @@ void ammoBoostRun(MenuEntry *e) {
         if(Process::IsPaused()||!reflectRoots(now,nq)||now!=root||nq!=q||
            !ammoRead(snap.side[0]+4*i,&current,4)||current!=p||
            !ammoRead(p,w,sizeof(w))||!ship::ammoLaunchMatch(w))continue;
-        const U a=p+0x3C,value=ship::bits(float(ammoSpeed100)/100.0f);
-        MemInfo info;PageInfo page;
-        if(R_FAILED(svcQueryMemory(&info,&page,a))||
-           (static_cast<U>(info.perm)&(MEMPERM_READ|MEMPERM_WRITE))!=(MEMPERM_READ|MEMPERM_WRITE)||
-           a<info.base_addr||uint64_t(a)+4>uint64_t(info.base_addr)+info.size||
-           !ammoRead(a,&current,4)||current!=0x3E19999A){ammoBoostStop(true);return;}
-        if(!Process::Write32(a,value)||!ammoRead(a,&current,4)||current!=value){
+        const U a=p+0x3C,b=p+0x60;
+        const U vx=ship::bits(float(ammoSpeed100)/100.0f);
+        const U vy=ship::bits(float(ammoVertical100)/100.0f);
+        auto writable=[](U addr){
+            MemInfo info;PageInfo page;
+            return !(addr&3)&&R_SUCCEEDED(svcQueryMemory(&info,&page,addr))&&
+                (static_cast<U>(info.perm)&(MEMPERM_READ|MEMPERM_WRITE))==(MEMPERM_READ|MEMPERM_WRITE)&&
+                addr>=info.base_addr&&uint64_t(addr)+4<=uint64_t(info.base_addr)+info.size;
+        };
+        U oldY=0;
+        // Both fields and the live spawn state must still match before any write.
+        if(!writable(a)||!writable(b)||!ammoRead(a,&current,4)||current!=w[0x3C/4]||
+           !ammoRead(b,&oldY,4)||oldY!=w[0x60/4]){ammoBoostStop(true);return;}
+        if(!Process::Write32(a,vx)||
+           (ammoVertical100!=20&&!Process::Write32(b,vy))||
+           !ammoRead(a,&current,4)||current!=vx||
+           (ammoVertical100!=20&&(!ammoRead(b,&current,4)||current!=vy))){
             ammoBoostStop(true);return;
         }
         ++t.count;t.last=p;
@@ -4650,7 +4671,8 @@ int main(void) {
     *enemyShip += new MenuEntry("弾の軌道：記録を終了・TXT保存",nullptr,ammoTraceSave);
     ammoRunner=new MenuEntry("弾の軌道記録処理（操作不要）",ammoTraceRun);
     *enemyShip += ammoRunner;
-    *enemyShip += new MenuEntry("弾の飛距離：速度設定（試作）",nullptr,ammoBoostSpeed);
+    *enemyShip += new MenuEntry("弾の飛距離：横速度設定（試作）",nullptr,ammoBoostSpeed);
+    *enemyShip += new MenuEntry("弾の飛距離：縦初速設定（試作）",nullptr,ammoBoostVertical);
     *enemyShip += new MenuEntry("弾の飛距離 ON/OFF（試作）",nullptr,ammoBoostToggle);
     *enemyShip += new MenuEntry("弾の飛距離：動作状況",nullptr,ammoBoostReport);
     ammoBoostRunner=new MenuEntry("弾の飛距離自動処理（操作不要）",ammoBoostRun);
