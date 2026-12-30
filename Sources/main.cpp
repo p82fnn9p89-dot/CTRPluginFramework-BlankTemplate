@@ -4292,6 +4292,8 @@ static bool ammoRead(U a,void *out,U size) {
        a<info.base_addr||uint64_t(a)+size>uint64_t(info.base_addr)+info.size)return false;
     std::memcpy(out,reinterpret_cast<const void*>(uintptr_t(a)),size);return true;
 }
+static constexpr U AMMO_SLOT_COUNT=34;
+static_assert(AMMO_SLOT_COUNT*sizeof(U)==0x88,"ammo slots");
 static U ammoBoostTraceStatus();
 static U ammoBoostTraceCount();
 struct AmmoTrack {
@@ -4311,7 +4313,7 @@ struct AmmoTrace {
     bool active=false;
     U tick=0,root=0,q=0,first=0,skipped=0,stopReason=0,totalTracks=0,evicted=0;
     ship::ReflectSnapshot battle;
-    U baseline[2][32]={},sampleCount[2]={},previous[2][32]={};
+    U baseline[2][AMMO_SLOT_COUNT]={},sampleCount[2]={},previous[2][AMMO_SLOT_COUNT]={};
     std::vector<AmmoTrack> tracks;
     std::vector<AmmoSample> samples;
     std::vector<AmmoFlight> flights;
@@ -4346,8 +4348,8 @@ void ammoTraceStart(MenuEntry*) {
     if(!nameDiagnosticReady(false))return;
     AmmoTrace t;
     if(!ammoTracePair(t.battle,t.root,t.q)||
-       !ammoRead(t.battle.side[0],t.baseline[0],0x80)||
-       !ammoRead(t.battle.side[1],t.baseline[1],0x80)){
+       !ammoRead(t.battle.side[0],t.baseline[0],sizeof(t.baseline[0]))||
+       !ammoRead(t.battle.side[1],t.baseline[1],sizeof(t.baseline[1]))){
         MessageBox("船バトルの弾一覧を確認できません。")();return;
     }
     std::memcpy(t.previous,t.baseline,sizeof(t.previous));
@@ -4365,10 +4367,10 @@ void ammoTraceRun(MenuEntry *e) {
     }
     ++t.tick;
     for(U side=0;side<1;++side){
-        U slots[32]={};
-        if(!ammoRead(snap.side[side],slots,0x80)){t.stopReason=2;ammoTraceStop();return;}
-        for(U &old:t.baseline[side])if(old&&std::find(slots,slots+32,old)==slots+32)old=0;
-        for(U slot=0;slot<32;++slot){
+        U slots[AMMO_SLOT_COUNT]={};
+        if(!ammoRead(snap.side[side],slots,sizeof(slots))){t.stopReason=2;ammoTraceStop();return;}
+        for(U &old:t.baseline[side])if(old&&std::find(slots,slots+AMMO_SLOT_COUNT,old)==slots+AMMO_SLOT_COUNT)old=0;
+        for(U slot=0;slot<AMMO_SLOT_COUNT;++slot){
             U p=slots[slot];if(!p)continue;
             bool old=false;for(U b:t.baseline[side])if(b==p){old=true;break;}
             if(old)continue;
@@ -4379,7 +4381,7 @@ void ammoTraceRun(MenuEntry *e) {
             });
             if(found==t.tracks.end()){
                 // An evicted but still-live object must not be counted again.
-                if(std::find(t.previous[side],t.previous[side]+32,p)!=t.previous[side]+32)continue;
+                if(std::find(t.previous[side],t.previous[side]+AMMO_SLOT_COUNT,p)!=t.previous[side]+AMMO_SLOT_COUNT)continue;
                 ammoTraceMakeRoom(t);
                 U table=0;ammoRead(p,&table,4);
                 t.tracks.push_back({p,side,slot,t.tick,table,t.tick,ammoBoostTraceStatus()});
@@ -4427,7 +4429,7 @@ void ammoTraceSave(MenuEntry*) {
         if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.5.7 rolling full-flight trace (read only)\n";
+    std::string out="Slime MoriMori 3 JP v0.5.8 rolling full-flight trace (read only)\n";
     out+="TICKS="+std::to_string(t.tick)+" FIRST_PLAYER="+std::to_string(t.first)+
         " SAMPLES="+std::to_string(t.samples.size())+" SKIPPED="+std::to_string(t.skipped)+
         " TOTAL_TRACKS="+std::to_string(t.totalTracks)+" EVICTED="+std::to_string(t.evicted)+
@@ -4491,14 +4493,14 @@ void ammoTraceSave(MenuEntry*) {
     MessageBox("TXT保存成功\n"+filename+"\n直近："+std::to_string(t.tracks.size())+" / 累計："+std::to_string(t.totalTracks))();
 }
 
-// v0.5.7: paused deck snapshot, independent of new-pointer detection.
+// v0.5.8: paused deck snapshot, independent of new-pointer detection.
 // Scan only the verified/readable game heap range. Include all current side
 // slots, even baseline objects, and matching actor headers outside those lists.
 void ammoDeckSave(MenuEntry*) {
     if(!nameDiagnosticReady(false)||!specialCodeGuard())return;
-    ship::ReflectSnapshot snap;U root=0,q=0,slots[2][32]={};
+    ship::ReflectSnapshot snap;U root=0,q=0,slots[2][AMMO_SLOT_COUNT]={};
     if(!ammoTracePair(snap,root,q)||
-       !ammoRead(snap.side[0],slots[0],0x80)||!ammoRead(snap.side[1],slots[1],0x80)){
+       !ammoRead(snap.side[0],slots[0],sizeof(slots[0]))||!ammoRead(snap.side[1],slots[1],sizeof(slots[1]))){
         MessageBox("敵専用船での船バトル中に実行してください。")();return;
     }
     std::string path,filename;
@@ -4509,7 +4511,7 @@ void ammoDeckSave(MenuEntry*) {
         if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.5.7 paused deck snapshot, read only\n";
+    std::string out="Slime MoriMori 3 JP v0.5.8 paused deck snapshot, read only\n";
     out+="ROOT="+hex8(root)+" Q="+hex8(q)+" SIDE0="+hex8(snap.side[0])+
         " SIDE1="+hex8(snap.side[1])+" BOOST="+std::to_string(ammoBoostTraceStatus())+
         " COUNT="+std::to_string(ammoBoostTraceCount())+" TRACE_TICK="+std::to_string(ammoTrace.tick)+"\n";
@@ -4527,13 +4529,13 @@ void ammoDeckSave(MenuEntry*) {
             " VX="+hex8(w[0x3C/4])+" VY="+hex8(w[0x1F0/4])+
             " STATE="+hex8(w[0xF4/4])+" PREV="+hex8(w[0xF8/4])+
             " A8="+hex8(w[0xA8/4])+"\n";
-        for(U side=0;side<2;++side)for(U i=0;i<32;++i)if(slots[side][i]==ptr)
+        for(U side=0;side<2;++side)for(U i=0;i<AMMO_SLOT_COUNT;++i)if(slots[side][i]==ptr)
             out+=" MEMBER SIDE="+std::to_string(side)+" SLOT="+std::to_string(i)+"\n";
         if(root==ammoTrace.root&&q==ammoTrace.q){
             for(const auto &a:ammoTrace.tracks)if(a.ptr==ptr)
                 out+=" TRACE_TRACK SIDE="+std::to_string(a.side)+" BORN="+std::to_string(a.born)+
                     " LAST="+std::to_string(a.seen)+"\n";
-            for(U side=0;side<2;++side)for(U i=0;i<32;++i)if(ammoTrace.baseline[side][i]==ptr)
+            for(U side=0;side<2;++side)for(U i=0;i<AMMO_SLOT_COUNT;++i)if(ammoTrace.baseline[side][i]==ptr)
                 out+=" TRACE_BASELINE SIDE="+std::to_string(side)+" SLOT="+std::to_string(i)+"\n";
         }
         for(U off=0;off<128;off+=4){
@@ -4588,8 +4590,8 @@ void ammoDeckSave(MenuEntry*) {
 // v0.5.3: trial +0x1F0 vertical velocity candidate, not the recomputed +0x60 delta.
 struct AmmoBoost {
     bool active=false,fault=false;
-    U root=0,q=0,count=0,last=0,late=0;
-    U base[32]={};
+    U root=0,q=0,count=0,last=0,late=0,extra=0;
+    U base[AMMO_SLOT_COUNT]={};
     ship::ReflectSnapshot battle;
 };
 static AmmoBoost ammoBoost;
@@ -4636,7 +4638,7 @@ void ammoBoostToggle(MenuEntry*) {
        "（×100）\nセーブせず試しますか？",DialogType::DialogYesNo)())return;
     if(!nameDiagnosticReady(false)||!ammoBoostGuard())return;
     AmmoBoost t;
-    if(!ammoTracePair(t.battle,t.root,t.q)||!ammoRead(t.battle.side[0],t.base,0x80)){
+    if(!ammoTracePair(t.battle,t.root,t.q)||!ammoRead(t.battle.side[0],t.base,sizeof(t.base))){
         MessageBox("敵専用船での船バトル中に開始してください。")();return;
     }
     ammoBoost=t;ammoBoost.active=true;ammoBoostRunner->Enable();
@@ -4649,7 +4651,8 @@ void ammoBoostReport(MenuEntry*) {
     msg+="\n横速度（×100）："+std::to_string(ammoSpeed100)+
         "\n縦初速（×100）："+std::to_string(ammoVertical100)+
         "\n2～3フレーム目で検出："+std::to_string(t.late)+
-        "\n変更した弾の数："+std::to_string(t.count)+"\n最後の弾："+hex8(t.last);
+        "\n変更した弾の数："+std::to_string(t.count)+"\n33・34番目の枠で変更："+std::to_string(t.extra)+
+        "\n最後の弾："+hex8(t.last);
     MessageBox box(msg);box();
 }
 void ammoBoostRun(MenuEntry *e) {
@@ -4660,10 +4663,10 @@ void ammoBoostRun(MenuEntry *e) {
     if(!ammoTracePair(snap,root,q)||root!=t.root||q!=t.q||!ship::reflectSameBattle(t.battle,snap)){
         ammoBoostStop();return;
     }
-    U slots[32]={};
+    U slots[AMMO_SLOT_COUNT]={};
     if(!ammoRead(snap.side[0],slots,sizeof(slots))){ammoBoostStop();return;}
-    for(U &old:t.base)if(old&&std::find(slots,slots+32,old)==slots+32)old=0;
-    for(U i=0;i<32;++i){
+    for(U &old:t.base)if(old&&std::find(slots,slots+AMMO_SLOT_COUNT,old)==slots+AMMO_SLOT_COUNT)old=0;
+    for(U i=0;i<AMMO_SLOT_COUNT;++i){
         U p=slots[i];if(!p)continue;
         bool old=false;for(U orig:t.base)if(orig==p){old=true;break;}if(old)continue;
         U w[128]={};
@@ -4696,7 +4699,7 @@ void ammoBoostRun(MenuEntry *e) {
             ammoBoostStop(true);return;
         }
         if(frame>1)++t.late;
-        ++t.count;t.last=p;
+        ++t.count;if(i>=32)++t.extra;t.last=p;
     }
 }
 
