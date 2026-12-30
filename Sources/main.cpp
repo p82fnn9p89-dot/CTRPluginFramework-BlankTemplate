@@ -3834,7 +3834,7 @@ void shipPartApply(MenuEntry*) {
     if(!shipPartReady(before))return;
     if(before==ship::SPECIAL_PARTS){MessageBox("すでに敵専用船です。")();return;}
     if(shipPartJournal.active){MessageBox("先に今回の変更を戻してください。")();return;}
-    if(!MessageBox("港の装備画面にいますか？\n"+shipPartString(before)+" → 12 12 12 12\n外見・船内のみ。特殊能力は未実装。\nまだセーブしないでください。",DialogType::DialogYesNo)())return;
+    if(!MessageBox("港の装備画面にいますか？\n"+shipPartString(before)+" → 12 12 12 12\n外見・船内を変更します。能力は別の自動ON/OFFで有効になります。\nまだセーブしないでください。",DialogType::DialogYesNo)())return;
     U now=0;if(!shipPartReady(now)||now!=before)return;
     unsigned r=shipPartJournal.apply(memory,before);
     if(r==0)MessageBox("敵専用船IDに変更しました。\n装備画面を開き直してください。\nセーブせず動作確認してください。")();
@@ -4027,6 +4027,9 @@ static bool specialBattlePair() {
 }
 // Activation only while paused, current battle only, special parts only.
 static ship::ReflectTrial reflectTrial;
+static bool specialAutoEnabled=false;
+static bool specialAutoFault=false;
+static bool specialAutoDispatch=false;
 static MenuEntry *reflectRunner=nullptr;
 static bool reflectReadGlobal(U a,U &root) {
     MemInfo info;PageInfo page;
@@ -4039,6 +4042,7 @@ static bool reflectRoots(U &root,U &queue) {
     return reflectReadGlobal(0x004D5BCC,root)&&reflectReadGlobal(0x004D5BBC,queue);
 }
 void reflectToggle(MenuEntry*) {
+    if(specialAutoEnabled||specialAutoFault){MessageBox("先に敵専用船の能力自動ON/OFFをOFFにしてください。異常停止時は再起動してください。")();return;}
     if(reflectTrial.active){
         reflectTrial.stop();
         if(reflectRunner)reflectRunner->Disable();
@@ -4069,6 +4073,7 @@ void reflectReport(MenuEntry*) {
     MessageBox box(text);box();
 }
 void reflectRun(MenuEntry *e) {
+    if(specialAutoEnabled&&!specialAutoDispatch){e->Disable();return;}
     if(!reflectTrial.active){e->Disable();return;}
     if(engine.armed){reflectTrial.stop();e->Disable();return;}
     if(Process::IsPaused())return;
@@ -4629,6 +4634,7 @@ void ammoBoostVertical(MenuEntry*) {
     ammoVertical100=value;
 }
 void ammoBoostToggle(MenuEntry*) {
+    if(specialAutoEnabled||specialAutoFault){MessageBox("先に敵専用船の能力自動ON/OFFをOFFにしてください。異常停止時は再起動してください。")();return;}
     if(ammoBoost.active){ammoBoostStop();MessageBox("弾の飛距離試作：OFF\n飛行中の弾は変更された速度のままです。")();return;}
     if(!nameDiagnosticReady(false)||!ammoBoostRunner||!ammoBoostGuard()){
         MessageBox("確認済み命令または実行環境と不一致。")();return;
@@ -4656,6 +4662,7 @@ void ammoBoostReport(MenuEntry*) {
     MessageBox box(msg);box();
 }
 void ammoBoostRun(MenuEntry *e) {
+    if(specialAutoEnabled&&!specialAutoDispatch){e->Disable();return;}
     auto &t=ammoBoost;
     if(!t.active){e->Disable();return;}
     if(Process::IsPaused())return;
@@ -4701,6 +4708,137 @@ void ammoBoostRun(MenuEntry *e) {
         if(frame>1)++t.late;
         ++t.count;if(i>=32)++t.extra;t.last=p;
     }
+}
+
+
+// v0.5.9: one opt-in supervisor owns the two verified battle handlers.
+// The manual diagnostic runners are never enabled simultaneously with it.
+static MenuEntry *specialAutoRunner=nullptr;
+struct SpecialAutoSession {
+    bool attached=false,seenEnd=false;
+    U root=0,q=0,starts=0;
+    ship::ReflectSnapshot last;
+};
+static SpecialAutoSession specialAuto;
+static bool specialIdentitySame(const ship::ReflectSnapshot &a,const ship::ReflectSnapshot &b){
+    // Max HP changes are not evidence of a new battle.
+    return a.root==b.root&&a.side[0]==b.side[0]&&a.side[1]==b.side[1]&&
+        a.model[0]==b.model[0]&&a.model[1]==b.model[1]&&
+        a.instance[0]==b.instance[0]&&a.instance[1]==b.instance[1];
+}
+// Fixed signature reads only; the general code scanner remains pause-only.
+static bool specialAutoLiveGuard(){
+    const U check[][2]={
+        {0x00419C30,0x00150838},{0x004239FC,0x0018B4B0},
+        {0x0018B4B0,0xE92D4010},{0x0018B4B8,0xEBFF14DE},{0x0018B4D4,0xE5840110},
+        {0x003A67EC,0xE59F1004},{0x003A67F8,0x00447FA0},
+        {0x00447FA4,0x003A67FC},{0x00447FB8,0x003A67BC},
+        {0x001B4760,0xE5960014},{0x001B4770,0xE5969018},
+        {0x001B47A0,0xEB00FAF1},{0x001B47AC,0xE5860014},
+        {0x001B47EC,0xEB02F2D8},{0x00271354,0xE92D4070},
+        {0x0027DAE0,0xE5810014},{0x0027DAFC,0xE5810018}
+    };
+    for(const auto &c:check){U v=0;if(!reflectReadGlobal(c[0],v)||v!=c[1])return false;}
+    return true;
+}
+static void specialAutoStop(bool bad=false){
+    specialAutoEnabled=false;specialAutoFault=specialAutoFault||bad;
+    reflectTrial.stop(bad);ammoBoostStop(bad);
+    if(reflectRunner)reflectRunner->Disable();
+    if(specialAutoRunner)specialAutoRunner->Disable();
+}
+void specialAutoToggle(MenuEntry*){
+    if(specialAutoEnabled){
+        specialAutoStop();MessageBox("敵専用船の能力自動：OFF\n発射済みの弾・登録済み反撃はそのままです。")();return;
+    }
+    if(specialAutoFault||ammoBoost.fault||reflectTrial.fault){
+        MessageBox("書込異常のため停止中です。セーブせず再起動してください。")();return;
+    }
+    if(!nameDiagnosticReady(false)||!specialAutoRunner||!reflectRunner||!ammoBoostRunner||
+       !ammoBoostGuard()||!reflectQueueGuard()){
+        MessageBox("確認済み実行環境と不一致。変更なし。")();return;
+    }
+    if(reflectTrial.active||ammoBoost.active){
+        MessageBox("先に個別の能力をOFFにしてください。")();return;
+    }
+    if(!MessageBox("今回のゲーム起動中だけ有効。\n敵専用船での戦闘開始時に自動装填・反撃を開始します。\n通常船では動作しません。\nステータス自動反映との同時使用不可。\nセーブせず試しますか？",DialogType::DialogYesNo)())return;
+    if(!nameDiagnosticReady(false)||!ammoBoostGuard()||!reflectQueueGuard())return;
+    specialAuto=SpecialAutoSession();specialAutoEnabled=true;
+    specialAutoRunner->Enable();
+    MessageBox("能力自動：ON\n敵専用船で戦闘を開始してください。")();
+}
+void specialAutoReport(MenuEntry*){
+    std::string msg=specialAutoFault?"異常停止：再起動推奨":!specialAutoEnabled?"能力自動：OFF":
+        reflectTrial.active&&ammoBoost.active?"能力自動：戦闘中":"能力自動：戦闘待ち";
+    msg+="\n開始した戦闘数："+std::to_string(specialAuto.starts)+
+        "\n変更した弾（直近戦闘）："+std::to_string(ammoBoost.count)+
+        "\n反撃発動（直近戦闘）："+std::to_string(reflectTrial.bursts)+
+        "\n反撃登録回数："+std::to_string(reflectTrial.shots)+
+        "\n次の被弾回数："+std::to_string(reflectTrial.next);
+    MessageBox box(msg);box();
+}
+void specialAutoRun(MenuEntry *e){
+    if(!specialAutoEnabled){e->Disable();return;}
+    if(Process::IsPaused())return;
+    if(engine.armed){specialAutoStop();return;}
+    if(reflectTrial.fault||ammoBoost.fault){specialAutoStop(true);return;}
+    U root=0,q=0,pending=0,rate=0;
+    ship::ReflectSnapshot snap;
+    const bool roots=reflectRoots(root,q);
+    const auto ready=roots?ship::reflectRead(memory,root,snap):ship::ReflectInvalid;
+    const bool valid=ready!=ship::ReflectInvalid&&ship::reflectQueueRead(memory,q,snap,pending,rate);
+    if(!valid){
+        // Accept an explicit battle exit or a confirmed zero HP of the old
+        // manager. A transient mismatching read alone must not re-arm.
+        if(!ship::shipRuntimePresent(memory))specialAuto.seenEnd=true;
+        if(specialAuto.attached&&roots&&root==specialAuto.root&&q==specialAuto.q){
+            const auto &old=specialAuto.last;
+            U hp=1;
+            for(U side=0;side<2;++side){
+                U base=side?ship::SHIP_ENEMY:ship::SHIP_PLAYER;
+                if(ship::eq(memory,root+4+side*4,old.side[side])&&
+                   ship::eq(memory,base,ship::SHIP_NORMAL_TABLE)&&
+                   ship::eq(memory,base+0xC0,0)&&
+                   memory.read(old.side[side]+0x11C,hp)&&hp==0)specialAuto.seenEnd=true;
+            }
+        }
+        if(reflectTrial.active)reflectTrial.stop();
+        if(ammoBoost.active)ammoBoostStop();
+        return;
+    }
+    const bool same=specialAuto.attached&&root==specialAuto.root&&q==specialAuto.q&&
+        specialIdentitySame(specialAuto.last,snap);
+    if(reflectTrial.active&&ammoBoost.active&&same&&!specialAuto.seenEnd){
+        // Reuse the original verified routines, without enabling their entries.
+        specialAutoDispatch=true;
+        reflectRun(reflectRunner);
+        if(!reflectTrial.fault&&reflectTrial.active)ammoBoostRun(ammoBoostRunner);
+        specialAutoDispatch=false;
+        if(reflectTrial.fault||ammoBoost.fault){specialAutoStop(true);return;}
+        if(!reflectTrial.active||!ammoBoost.active){reflectTrial.stop();ammoBoostStop();}
+        return;
+    }
+    if(reflectTrial.active)reflectTrial.stop();
+    if(ammoBoost.active)ammoBoostStop();
+    // Never re-arm inside the same live battle after a guard stop.
+    if((same&&!specialAuto.seenEnd)||ready!=ship::ReflectReady||snap.hits!=0)return;
+    if(!specialAutoLiveGuard()){specialAutoStop(true);return;}
+    AmmoBoost boost;
+    if(!ammoTracePair(boost.battle,boost.root,boost.q)||boost.root!=root||boost.q!=q||
+       !ship::reflectSameBattle(snap,boost.battle)||
+       !ammoRead(snap.side[0],boost.base,sizeof(boost.base))||
+       !reflectTrial.start(memory,root,q))return;
+    // A first-frame launch may already exist at auto-start. Only release
+    // such baseline pointers if they match the same strict launch signature.
+    for(U &p:boost.base){
+        U w[128]={};
+        if(p&&ammoRead(p,w,sizeof(w))&&ship::ammoLaunchFrame(w))p=0;
+    }
+    ammoBoost=boost;ammoBoost.active=true;
+    specialAuto.attached=true;specialAuto.seenEnd=false;specialAuto.root=root;specialAuto.q=q;
+    specialAuto.last=snap;++specialAuto.starts;
+    specialAutoDispatch=true;ammoBoostRun(ammoBoostRunner);specialAutoDispatch=false;
+    if(ammoBoost.fault)specialAutoStop(true);
 }
 
 static std::string hex16(uint16_t v) {
@@ -4817,7 +4955,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,5,0,"Ship Stats JP - test\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,5,9,"Ship Stats JP - v0.5.9\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -4832,29 +4970,35 @@ int main(void) {
     *m += new MenuEntry("装備画面に反映（自動取得）",nullptr,equipAuto);
     *m += new MenuEntry("装備画面に反映（手動）",nullptr,equipApply);
     *m += new MenuEntry("装備変更を戻す",nullptr,equipRestore);
-    MenuFolder *enemyShip=new MenuFolder("敵専用船（試作）");
+    MenuFolder *enemyShip=new MenuFolder("敵専用船");
     *enemyShip += new MenuEntry("現在の船体・装備ID",nullptr,shipPartStatus);
     *enemyShip += new MenuEntry("敵専用船に変更（港のみ）",nullptr,shipPartApply);
     *enemyShip += new MenuEntry("元の船に戻す（今回の起動中）",nullptr,shipPartRestore);
-    *enemyShip += new MenuEntry("自動装填・反撃の参照検索・修正版（読取のみ）",nullptr,specialAbilityExport);
-    *enemyShip += new MenuEntry("戦闘状態のスナップショット（読取のみ）",nullptr,specialStateExport);
-    *enemyShip += new MenuEntry("自動装填：弾の状態をTXT保存（読取のみ）",nullptr,ammoSnapshot);
-    *enemyShip += new MenuEntry("弾の軌道：記録開始（読取のみ）",nullptr,ammoTraceStart);
-    *enemyShip += new MenuEntry("弾の軌道：記録を終了・TXT保存",nullptr,ammoTraceSave);
-    *enemyShip += new MenuEntry("甲板の弾：全体検索・TXT保存（読取のみ）",nullptr,ammoDeckSave);
+    *enemyShip += new MenuEntry("能力自動 ON/OFF（装填・反撃）",nullptr,specialAutoToggle);
+    *enemyShip += new MenuEntry("能力自動：動作状況",nullptr,specialAutoReport);
+    specialAutoRunner=new MenuEntry("能力自動処理（操作不要）",specialAutoRun);
+    *enemyShip += specialAutoRunner;
+    *enemyShip += new MenuEntry("弾の飛距離：横速度設定",nullptr,ammoBoostSpeed);
+    *enemyShip += new MenuEntry("弾の飛距離：縦初速設定",nullptr,ammoBoostVertical);
+    MenuFolder *shipDiag=new MenuFolder("詳細・診断（旧個別操作）");
+    *shipDiag += new MenuEntry("自動装填・反撃の参照検索・修正版（読取のみ）",nullptr,specialAbilityExport);
+    *shipDiag += new MenuEntry("戦闘状態のスナップショット（読取のみ）",nullptr,specialStateExport);
+    *shipDiag += new MenuEntry("自動装填：弾の状態をTXT保存（読取のみ）",nullptr,ammoSnapshot);
+    *shipDiag += new MenuEntry("弾の軌道：記録開始（読取のみ）",nullptr,ammoTraceStart);
+    *shipDiag += new MenuEntry("弾の軌道：記録を終了・TXT保存",nullptr,ammoTraceSave);
+    *shipDiag += new MenuEntry("甲板の弾：全体検索・TXT保存（読取のみ）",nullptr,ammoDeckSave);
     ammoRunner=new MenuEntry("弾の軌道記録処理（操作不要）",ammoTraceRun);
-    *enemyShip += ammoRunner;
-    *enemyShip += new MenuEntry("弾の飛距離：横速度設定（試作）",nullptr,ammoBoostSpeed);
-    *enemyShip += new MenuEntry("弾の飛距離：縦初速設定（試作）",nullptr,ammoBoostVertical);
-    *enemyShip += new MenuEntry("弾の飛距離 ON/OFF（試作）",nullptr,ammoBoostToggle);
-    *enemyShip += new MenuEntry("弾の飛距離：動作状況",nullptr,ammoBoostReport);
+    *shipDiag += ammoRunner;
+    *shipDiag += new MenuEntry("弾の飛距離 ON/OFF（試作）",nullptr,ammoBoostToggle);
+    *shipDiag += new MenuEntry("弾の飛距離：動作状況",nullptr,ammoBoostReport);
     ammoBoostRunner=new MenuEntry("弾の飛距離自動処理（操作不要）",ammoBoostRun);
-    *enemyShip += ammoBoostRunner;
-    *enemyShip += new MenuEntry("反撃能力 ON/OFF（戦闘中の試作）",nullptr,reflectToggle);
-    *enemyShip += new MenuEntry("反撃能力の動作状況",nullptr,reflectReport);
+    *shipDiag += ammoBoostRunner;
+    *shipDiag += new MenuEntry("反撃能力 ON/OFF（戦闘中の試作）",nullptr,reflectToggle);
+    *shipDiag += new MenuEntry("反撃能力の動作状況",nullptr,reflectReport);
     reflectRunner=new MenuEntry("反撃自動処理（操作不要）",reflectRun);
-    *enemyShip += reflectRunner;
-    *enemyShip += new MenuEntry("敵船・味方船データをTXT保存",nullptr,shipSurveyExport);
+    *shipDiag += reflectRunner;
+    *shipDiag += new MenuEntry("敵船・味方船データをTXT保存",nullptr,shipSurveyExport);
+    *enemyShip += shipDiag;
     *m += enemyShip;
     MenuFolder *crew=new MenuFolder("仲間ID変更（試作）");
     *crew += new MenuEntry("現在の仲間IDを確認",nullptr,crewReport);
@@ -4925,10 +5069,12 @@ int main(void) {
     *m += runner;
     m->Run();
     engine.arm(false);
+    specialAutoStop();
     reflectTrial.stop();
     ammoTraceStop();
     ammoBoostStop();
     delete m;
+    specialAutoRunner=nullptr;
     reflectRunner=nullptr;
     ammoRunner=nullptr;
     ammoBoostRunner=nullptr;
