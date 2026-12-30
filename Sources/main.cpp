@@ -2169,7 +2169,7 @@ enum ReflectRead { ReflectInvalid, ReflectWait, ReflectReady };
 static bool reflectRam(U a,U size) {
     return !(a&3)&&a>=0x08100000&&uint64_t(a)+size<=0x08600000;
 }
-static ReflectRead reflectRead(Memory &m,U root,ReflectSnapshot &s) {
+static ReflectRead reflectRead(Memory &m,U root,ReflectSnapshot &s,bool allowZeroHP=false) {
     s=ReflectSnapshot();s.root=root;
     if(!reflectRam(root,12)||!eq(m,SHIP_PARTS,SPECIAL_PARTS)||
        !m.read(root+4,s.side[0])||!m.read(root+8,s.side[1])||
@@ -2187,7 +2187,7 @@ static ReflectRead reflectRead(Memory &m,U root,ReflectSnapshot &s) {
            !m.read(base+0xC0,hp)||!m.read(base+0xC4,mirror)||
            !m.read(s.side[i]+0x11C,s.hp[i])||!m.read(s.side[i]+0x120,s.max[i])||
            s.max[i]!=max||s.hp[i]>max||hp>max||mirror>max||
-           !s.hp[i]||!hp)return ReflectInvalid;
+           (!allowZeroHP&&(!s.hp[i]||!hp)))return ReflectInvalid;
         if(hp!=s.hp[i]||mirror!=hp)sync=false;
     }
     if(!m.read(SHIP_PLAYER+0xE0,s.hits)||s.hits>1000000)return ReflectInvalid;
@@ -4341,8 +4341,8 @@ static MenuEntry *ammoRunner=nullptr;
 static void ammoTraceStop() {
     ammoTrace.active=false;if(ammoRunner)ammoRunner->Disable();
 }
-static bool ammoTracePair(ship::ReflectSnapshot &snap,U &root,U &q) {
-    if(!reflectRoots(root,q)||ship::reflectRead(memory,root,snap)==ship::ReflectInvalid)return false;
+static bool ammoTracePair(ship::ReflectSnapshot &snap,U &root,U &q,bool allowZeroHP=false) {
+    if(!reflectRoots(root,q)||ship::reflectRead(memory,root,snap,allowZeroHP)==ship::ReflectInvalid)return false;
     U pending=0,rate=0;
     return ship::reflectQueueRead(memory,q,snap,pending,rate);
 }
@@ -4367,7 +4367,7 @@ void ammoTraceRun(MenuEntry *e) {
     if(!t.active){e->Disable();return;}
     if(Process::IsPaused())return;
     ship::ReflectSnapshot snap;U root=0,q=0;
-    if(!ammoTracePair(snap,root,q)||root!=t.root||q!=t.q||!ship::reflectSameBattle(t.battle,snap)){
+    if(!ammoTracePair(snap,root,q,true)||root!=t.root||q!=t.q||!ship::reflectSameBattle(t.battle,snap)){
         t.stopReason=1;ammoTraceStop();return;
     }
     ++t.tick;
@@ -4504,7 +4504,7 @@ void ammoTraceSave(MenuEntry*) {
 void ammoDeckSave(MenuEntry*) {
     if(!nameDiagnosticReady(false)||!specialCodeGuard())return;
     ship::ReflectSnapshot snap;U root=0,q=0,slots[2][AMMO_SLOT_COUNT]={};
-    if(!ammoTracePair(snap,root,q)||
+    if(!ammoTracePair(snap,root,q,true)||
        !ammoRead(snap.side[0],slots[0],sizeof(slots[0]))||!ammoRead(snap.side[1],slots[1],sizeof(slots[1]))){
         MessageBox("敵専用船での船バトル中に実行してください。")();return;
     }
@@ -4595,7 +4595,7 @@ void ammoDeckSave(MenuEntry*) {
 // v0.5.3: trial +0x1F0 vertical velocity candidate, not the recomputed +0x60 delta.
 struct AmmoBoost {
     bool active=false,fault=false;
-    U root=0,q=0,count=0,last=0,late=0,extra=0;
+    U root=0,q=0,count=0,last=0,late=0,extra=0,postZeroEnemy=0,postZeroAlly=0;
     U base[AMMO_SLOT_COUNT]={};
     ship::ReflectSnapshot battle;
 };
@@ -4658,7 +4658,7 @@ void ammoBoostReport(MenuEntry*) {
         "\n縦初速（×100）："+std::to_string(ammoVertical100)+
         "\n2～3フレーム目で検出："+std::to_string(t.late)+
         "\n変更した弾の数："+std::to_string(t.count)+"\n33・34番目の枠で変更："+std::to_string(t.extra)+
-        "\n最後の弾："+hex8(t.last);
+        "\n敵HP0後の変更："+std::to_string(t.postZeroEnemy)+"\n自船HP0後の変更："+std::to_string(t.postZeroAlly)+"\n最後の弾："+hex8(t.last);
     MessageBox box(msg);box();
 }
 void ammoBoostRun(MenuEntry *e) {
@@ -4667,7 +4667,7 @@ void ammoBoostRun(MenuEntry *e) {
     if(!t.active){e->Disable();return;}
     if(Process::IsPaused())return;
     ship::ReflectSnapshot snap;U root=0,q=0;
-    if(!ammoTracePair(snap,root,q)||root!=t.root||q!=t.q||!ship::reflectSameBattle(t.battle,snap)){
+    if(!ammoTracePair(snap,root,q,true)||root!=t.root||q!=t.q||!ship::reflectSameBattle(t.battle,snap)){
         ammoBoostStop();return;
     }
     U slots[AMMO_SLOT_COUNT]={};
@@ -4706,7 +4706,7 @@ void ammoBoostRun(MenuEntry *e) {
             ammoBoostStop(true);return;
         }
         if(frame>1)++t.late;
-        ++t.count;if(i>=32)++t.extra;t.last=p;
+        ++t.count;if(i>=32)++t.extra;if(snap.hp[1]==0)++t.postZeroEnemy;if(snap.hp[0]==0)++t.postZeroAlly;t.last=p;
     }
 }
 
@@ -4769,9 +4769,12 @@ void specialAutoToggle(MenuEntry*){
 }
 void specialAutoReport(MenuEntry*){
     std::string msg=specialAutoFault?"異常停止：再起動推奨":!specialAutoEnabled?"能力自動：OFF":
-        reflectTrial.active&&ammoBoost.active?"能力自動：戦闘中":"能力自動：戦闘待ち";
+        reflectTrial.active&&ammoBoost.active?"能力自動：戦闘中":
+        ammoBoost.active?"能力自動：戦闘中（装填のみ）":"能力自動：戦闘待ち";
     msg+="\n開始した戦闘数："+std::to_string(specialAuto.starts)+
         "\n変更した弾（直近戦闘）："+std::to_string(ammoBoost.count)+
+        "\n敵HP0後の弾変更："+std::to_string(ammoBoost.postZeroEnemy)+
+        "\n自船HP0後の弾変更："+std::to_string(ammoBoost.postZeroAlly)+
         "\n反撃発動（直近戦闘）："+std::to_string(reflectTrial.bursts)+
         "\n反撃登録回数："+std::to_string(reflectTrial.shots)+
         "\n次の被弾回数："+std::to_string(reflectTrial.next);
@@ -4788,34 +4791,42 @@ void specialAutoRun(MenuEntry *e){
     const auto ready=roots?ship::reflectRead(memory,root,snap):ship::ReflectInvalid;
     const bool valid=ready!=ship::ReflectInvalid&&ship::reflectQueueRead(memory,q,snap,pending,rate);
     if(!valid){
-        // Accept an explicit battle exit or a confirmed zero HP of the old
-        // manager. A transient mismatching read alone must not re-arm.
-        if(!ship::shipRuntimePresent(memory))specialAuto.seenEnd=true;
-        if(specialAuto.attached&&roots&&root==specialAuto.root&&q==specialAuto.q){
-            const auto &old=specialAuto.last;
-            U hp=1;
-            for(U side=0;side<2;++side){
-                U base=side?ship::SHIP_ENEMY:ship::SHIP_PLAYER;
-                if(ship::eq(memory,root+4+side*4,old.side[side])&&
-                   ship::eq(memory,base,ship::SHIP_NORMAL_TABLE)&&
-                   ship::eq(memory,base+0xC0,0)&&
-                   memory.read(old.side[side]+0x11C,hp)&&hp==0)specialAuto.seenEnd=true;
+        // v0.6.1: HP zero is not victory. Either side may have zero HP.
+        // Keep the existing ammo session only while the original live
+        // managers, queue and objects still match.
+        if(specialAuto.attached&&ammoBoost.active&&roots&&root==specialAuto.root&&q==specialAuto.q){
+            ship::ReflectSnapshot win;U wr=0,wq=0;
+            if(ammoTracePair(win,wr,wq,true)&&wr==root&&wq==q&&
+               ship::reflectSameBattle(ammoBoost.battle,win)&&
+               (win.hp[0]==0||win.hp[1]==0||
+                ship::eq(memory,ship::SHIP_PLAYER+0xC0,0)||ship::eq(memory,ship::SHIP_ENEMY+0xC0,0))){
+                reflectTrial.stop();
+                specialAutoDispatch=true;ammoBoostRun(ammoBoostRunner);specialAutoDispatch=false;
+                if(ammoBoost.fault)specialAutoStop(true);
+                return;
             }
         }
+        // Zero HP is NOT a battle boundary. Require teardown evidence or
+        // a new identity before re-arming, even if the addresses are reused.
+        if(!ship::shipRuntimePresent(memory)||
+           (specialAuto.attached&&roots&&(root!=specialAuto.root||q!=specialAuto.q)))
+            specialAuto.seenEnd=true;
         if(reflectTrial.active)reflectTrial.stop();
         if(ammoBoost.active)ammoBoostStop();
         return;
     }
     const bool same=specialAuto.attached&&root==specialAuto.root&&q==specialAuto.q&&
         specialIdentitySame(specialAuto.last,snap);
-    if(reflectTrial.active&&ammoBoost.active&&same&&!specialAuto.seenEnd){
+    if(ammoBoost.active&&same&&!specialAuto.seenEnd){
         // Reuse the original verified routines, without enabling their entries.
         specialAutoDispatch=true;
-        reflectRun(reflectRunner);
-        if(!reflectTrial.fault&&reflectTrial.active)ammoBoostRun(ammoBoostRunner);
+        if(reflectTrial.active)reflectRun(reflectRunner);
+        if(!reflectTrial.fault)ammoBoostRun(ammoBoostRunner);
         specialAutoDispatch=false;
         if(reflectTrial.fault||ammoBoost.fault){specialAutoStop(true);return;}
-        if(!reflectTrial.active||!ammoBoost.active){reflectTrial.stop();ammoBoostStop();}
+        // HP may have reached zero during this frame. The ammo handler
+        // checks identity independently; retaliation is stopped as needed.
+        if(!ammoBoost.active)reflectTrial.stop();
         return;
     }
     if(reflectTrial.active)reflectTrial.stop();
@@ -4955,7 +4966,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,5,9,"Ship Stats JP - test (v0.5.9)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,6,1,"Ship Stats JP - test (v0.6.1)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
