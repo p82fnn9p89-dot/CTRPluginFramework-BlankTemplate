@@ -21,6 +21,7 @@ constexpr U MAX=0x08215DEC, ATK=0x08215DF0, SPD=0x08215DF4;
 constexpr U CUR=0x08215E7C, MIR=0x08215E80, PTR=0x0814D018;
 struct Memory {
     virtual bool read(U a,U &v)=0;
+    virtual bool readSpan(U, U*, U) { return false; }
     virtual bool writable(U a)=0;
     virtual bool write(U a,U v)=0;
     virtual ~Memory() {}
@@ -2169,10 +2170,24 @@ enum ReflectRead { ReflectInvalid, ReflectWait, ReflectReady };
 static bool reflectRam(U a,U size) {
     return !(a&3)&&a>=0x08100000&&uint64_t(a)+size<=0x08600000;
 }
+// v0.6.3: bounded snapshot reads for the hot battle checks; never
+// cache memory permissions or contents across checks or game frames.
+// A backend without a readable contiguous range falls back to guarded words.
+template<U Bytes> struct ReflectWindow {
+    Memory &m;U base;U words[Bytes/4];bool bulk;
+    ReflectWindow(Memory &mem,U addr):m(mem),base(addr),bulk(mem.readSpan(addr,words,Bytes)){}
+    bool read(U offset,U &v){
+        if((offset&3)||offset>=Bytes)return false;
+        if(bulk){v=words[offset/4];return true;}
+        return m.read(base+offset,v);
+    }
+    bool eq(U offset,U value){U v=0;return read(offset,v)&&v==value;}
+};
 static ReflectRead reflectRead(Memory &m,U root,ReflectSnapshot &s,bool allowZeroHP=false) {
     s=ReflectSnapshot();s.root=root;
-    if(!reflectRam(root,12)||!eq(m,SHIP_PARTS,SPECIAL_PARTS)||
-       !m.read(root+4,s.side[0])||!m.read(root+8,s.side[1])||
+    if(!reflectRam(root,12)||!eq(m,SHIP_PARTS,SPECIAL_PARTS))return ReflectInvalid;
+    ReflectWindow<8> sides(m,root+4);
+    if(!sides.read(0,s.side[0])||!sides.read(4,s.side[1])||
        !reflectRam(s.side[0],0x140)||!reflectRam(s.side[1],0x140)||
        // v0.6.2: separate allocations (challenge log: +0x270).
        // Both ranges must be distinct and non-overlapping. Actual side
@@ -2182,18 +2197,20 @@ static ReflectRead reflectRead(Memory &m,U root,ReflectSnapshot &s,bool allowZer
     for(unsigned i=0;i<2;++i) {
         U base=i?SHIP_ENEMY:SHIP_PLAYER,peer=i?SHIP_PLAYER:SHIP_ENEMY;
         U flag=0,hp=0,mirror=0,max=0;
-        if(!eq(m,base,SHIP_NORMAL_TABLE)||!eq(m,base+0x2C,0x08151190)||
-           !eq(m,base+0x50,peer)||!m.read(base+0x4C,flag)||((flag>>8)&0xFF)!=i||
-           !m.read(base+4,s.model[i])||!reflectRam(s.model[i],4)||
-           !m.read(base+0x58,s.instance[i])||
-           !m.read(base+0x30,max)||!max||max>INT_MAX||
-           !m.read(base+0xC0,hp)||!m.read(base+0xC4,mirror)||
-           !m.read(s.side[i]+0x11C,s.hp[i])||!m.read(s.side[i]+0x120,s.max[i])||
+        ReflectWindow<0xE4> shipData(m,base);
+        ReflectWindow<8> hpData(m,s.side[i]+0x11C);
+        if(!shipData.eq(0,SHIP_NORMAL_TABLE)||!shipData.eq(0x2C,0x08151190)||
+           !shipData.eq(0x50,peer)||!shipData.read(0x4C,flag)||((flag>>8)&0xFF)!=i||
+           !shipData.read(4,s.model[i])||!reflectRam(s.model[i],4)||
+           !shipData.read(0x58,s.instance[i])||
+           !shipData.read(0x30,max)||!max||max>INT_MAX||
+           !shipData.read(0xC0,hp)||!shipData.read(0xC4,mirror)||
+           !hpData.read(0,s.hp[i])||!hpData.read(4,s.max[i])||
            s.max[i]!=max||s.hp[i]>max||hp>max||mirror>max||
            (!allowZeroHP&&(!s.hp[i]||!hp)))return ReflectInvalid;
         if(hp!=s.hp[i]||mirror!=hp)sync=false;
+        if(i==0&&(!shipData.read(0xE0,s.hits)||s.hits>1000000))return ReflectInvalid;
     }
-    if(!m.read(SHIP_PLAYER+0xE0,s.hits)||s.hits>1000000)return ReflectInvalid;
     return sync?ReflectReady:ReflectWait;
 }
 static bool reflectSameBattle(const ReflectSnapshot &a,const ReflectSnapshot &b) {
@@ -2206,9 +2223,10 @@ static bool reflectSameBattle(const ReflectSnapshot &a,const ReflectSnapshot &b)
 // +0x14/+0x30 are the corresponding HP-manager sides. Enemy pending/rate
 // are +0x44/+0x48. Never replace nonzero pending damage or healing.
 static bool reflectQueueRead(Memory &m,U queue,const ReflectSnapshot &s,U &pending,U &rate) {
-    return reflectRam(queue,0x4C)&&eq(m,queue,0x004284E4)&&
-        eq(m,queue+0x14,s.side[0])&&eq(m,queue+0x30,s.side[1])&&
-        m.read(queue+0x44,pending)&&m.read(queue+0x48,rate);
+    if(!reflectRam(queue,0x4C))return false;
+    ReflectWindow<0x4C> w(m,queue);
+    return w.eq(0,0x004284E4)&&w.eq(0x14,s.side[0])&&w.eq(0x30,s.side[1])&&
+        w.read(0x44,pending)&&w.read(0x48,rate);
 }
 struct ReflectTrial {
     bool active=false,fault=false;
@@ -2297,6 +2315,15 @@ class GameMemory final: public ship::Memory {
     }
 public:
     bool read(U a,U &v) override { return access(a,1)&&Process::Read32(a,v); }
+    bool readSpan(U a,U *out,U size) override {
+        if(!out||!size||size>0x200||(size&3)||(a&3)||
+           a<0x08100000||uint64_t(a)+size>0x08600000)return false;
+        MemInfo info;PageInfo page;
+        if(R_FAILED(svcQueryMemory(&info,&page,a))||
+           !(static_cast<U>(info.perm)&MEMPERM_READ)||a<info.base_addr||
+           uint64_t(a)+size>uint64_t(info.base_addr)+info.size)return false;
+        std::memcpy(out,reinterpret_cast<const void*>(uintptr_t(a)),size);return true;
+    }
     bool writable(U a) override { return access(a,3); }
     bool write(U a,U v) override { return access(a,3)&&Process::Write32(a,v); }
 };
@@ -4683,8 +4710,12 @@ void ammoBoostRun(MenuEntry *e) {
         if(!ammoRead(p,w,sizeof(w))||!ship::ammoLaunchFrame(w))continue;
         // Live pointer, first-step pattern and permission are checked again.
         U current=0,now=0,nq=0;
-        if(Process::IsPaused()||!reflectRoots(now,nq)||now!=root||nq!=q||
-           !ammoRead(snap.side[0]+4*i,&current,4)||current!=p||
+        ship::ReflectSnapshot fresh;
+        if(Process::IsPaused()||!ammoTracePair(fresh,now,nq,true)||now!=root||nq!=q||
+           !ship::reflectSameBattle(snap,fresh)){
+            ammoBoostStop();return;
+        }
+        if(!ammoRead(snap.side[0]+4*i,&current,4)||current!=p||
            !ammoRead(p,w,sizeof(w)))continue;
         const U frame=ship::ammoLaunchFrame(w);if(!frame)continue;
         const U a=p+0x3C,b=p+0x1F0;
@@ -4698,10 +4729,12 @@ void ammoBoostRun(MenuEntry *e) {
                 addr>=info.base_addr&&uint64_t(addr)+4<=uint64_t(info.base_addr)+info.size;
         };
         U oldY=0;
-        if(!writable(a)||!writable(b)||!ammoRead(a,&current,4)||current!=w[0x3C/4]||
-           !ammoRead(b,&oldY,4)||oldY!=w[0x1F0/4]){
-            ammoBoostStop(true);return;
-        }
+        if(!writable(a)||!writable(b)||!ammoRead(a,&current,4)||
+           !ammoRead(b,&oldY,4)){ammoBoostStop();return;}
+        if(current!=w[0x3C/4]||oldY!=w[0x1F0/4])continue;
+        // No write if the live manager or slot changed during the checks.
+        if(Process::IsPaused()||!reflectRoots(now,nq)||now!=root||nq!=q||
+           !ammoRead(snap.side[0]+4*i,&current,4)||current!=p)continue;
         if(!Process::Write32(a,vx)||
            (ammoVertical100!=20&&!Process::Write32(b,vy))||
            !ammoRead(a,&current,4)||current!=vx||
@@ -4969,7 +5002,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,6,2,"Ship Stats JP - test (v0.6.2)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,6,3,"Ship Stats JP - test (v0.6.3)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
