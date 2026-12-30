@@ -4427,7 +4427,7 @@ void ammoTraceSave(MenuEntry*) {
         if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.5.6 rolling full-flight trace (read only)\n";
+    std::string out="Slime MoriMori 3 JP v0.5.7 rolling full-flight trace (read only)\n";
     out+="TICKS="+std::to_string(t.tick)+" FIRST_PLAYER="+std::to_string(t.first)+
         " SAMPLES="+std::to_string(t.samples.size())+" SKIPPED="+std::to_string(t.skipped)+
         " TOTAL_TRACKS="+std::to_string(t.totalTracks)+" EVICTED="+std::to_string(t.evicted)+
@@ -4489,6 +4489,100 @@ void ammoTraceSave(MenuEntry*) {
     out+="UNREAD_CODE_WORDS="+std::to_string(unread)+"\n";
     if(!tableSave(path,out)){MessageBox("TXT保存失敗。記録は保持しています。")();return;}
     MessageBox("TXT保存成功\n"+filename+"\n直近："+std::to_string(t.tracks.size())+" / 累計："+std::to_string(t.totalTracks))();
+}
+
+// v0.5.7: paused deck snapshot, independent of new-pointer detection.
+// Scan only the verified/readable game heap range. Include all current side
+// slots, even baseline objects, and matching actor headers outside those lists.
+void ammoDeckSave(MenuEntry*) {
+    if(!nameDiagnosticReady(false)||!specialCodeGuard())return;
+    ship::ReflectSnapshot snap;U root=0,q=0,slots[2][32]={};
+    if(!ammoTracePair(snap,root,q)||
+       !ammoRead(snap.side[0],slots[0],0x80)||!ammoRead(snap.side[1],slots[1],0x80)){
+        MessageBox("敵専用船での船バトル中に実行してください。")();return;
+    }
+    std::string path,filename;
+    for(unsigned i=0;i<100;++i){
+        char n[40];std::snprintf(n,sizeof(n),"ammo_deck_%02u.txt",i);
+        filename=n;path="/luma/plugins/000400000005C300/"+filename;
+        int e=File::Exists(path);if(e==0)break;
+        if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}path.clear();
+    }
+    if(path.empty()){MessageBox("出力先が満杯です。")();return;}
+    std::string out="Slime MoriMori 3 JP v0.5.7 paused deck snapshot, read only\n";
+    out+="ROOT="+hex8(root)+" Q="+hex8(q)+" SIDE0="+hex8(snap.side[0])+
+        " SIDE1="+hex8(snap.side[1])+" BOOST="+std::to_string(ammoBoostTraceStatus())+
+        " COUNT="+std::to_string(ammoBoostTraceCount())+" TRACE_TICK="+std::to_string(ammoTrace.tick)+"\n";
+    std::vector<U> dumped;
+    dumped.reserve(320);
+    auto dump=[&](U ptr,const char *origin){
+        if(!ptr||std::find(dumped.begin(),dumped.end(),ptr)!=dumped.end())return;
+        U w[128]={};
+        if(!ammoRead(ptr,w,sizeof(w))){
+            out+="UNREADABLE PTR="+hex8(ptr)+" ORIGIN="+origin+"\n";return;
+        }
+        dumped.push_back(ptr);
+        out+="ACTOR PTR="+hex8(ptr)+" ORIGIN="+origin+" TABLE="+hex8(w[0])+
+            " X="+hex8(w[3])+" Y="+hex8(w[4])+" Z="+hex8(w[5])+
+            " VX="+hex8(w[0x3C/4])+" VY="+hex8(w[0x1F0/4])+
+            " STATE="+hex8(w[0xF4/4])+" PREV="+hex8(w[0xF8/4])+
+            " A8="+hex8(w[0xA8/4])+"\n";
+        for(U side=0;side<2;++side)for(U i=0;i<32;++i)if(slots[side][i]==ptr)
+            out+=" MEMBER SIDE="+std::to_string(side)+" SLOT="+std::to_string(i)+"\n";
+        if(root==ammoTrace.root&&q==ammoTrace.q){
+            for(const auto &a:ammoTrace.tracks)if(a.ptr==ptr)
+                out+=" TRACE_TRACK SIDE="+std::to_string(a.side)+" BORN="+std::to_string(a.born)+
+                    " LAST="+std::to_string(a.seen)+"\n";
+            for(U side=0;side<2;++side)for(U i=0;i<32;++i)if(ammoTrace.baseline[side][i]==ptr)
+                out+=" TRACE_BASELINE SIDE="+std::to_string(side)+" SLOT="+std::to_string(i)+"\n";
+        }
+        for(U off=0;off<128;off+=4){
+            out+=hex8(ptr+off*4)+":";
+            for(U j=0;j<4;++j)out+=" "+hex8(w[off+j]);
+            out+="\n";
+        }
+    };
+    for(U side=0;side<2;++side) {
+        U raw[0x140/4]={};
+        if(ammoRead(snap.side[side],raw,sizeof(raw))){
+            out+="MANAGER SIDE="+std::to_string(side)+"\n";
+            for(U off=0;off<0x140/4;off+=4){
+                out+=hex8(snap.side[side]+off*4)+":";
+                for(U j=0;j<4;++j)out+=" "+hex8(raw[off+j]);
+                out+="\n";
+            }
+        }
+        for(U p:slots[side])dump(p,"SLOT");
+    }
+    // Exact known header or shared actor header plus known state subobject.
+    // No state, position, or initial-velocity restriction for the known class.
+    U pages=0,hits=0,omitted=0;
+    alignas(4) U raw[1024];
+    for(U a=0x08100000;a<0x08800000;a+=0x1000){
+        if(!ammoRead(a,raw,sizeof(raw)))continue;
+        ++pages;
+        for(U i=0;i<1024;++i){
+            U v=raw[i];
+            if(v!=0x00447FA0&&((v&3)||v<0x00400000||v>0x004B6FC0))continue;
+            U ptr=a+i*4,w[3]={};
+            if(i+2<1024){w[0]=raw[i];w[1]=raw[i+1];w[2]=raw[i+2];}
+            else if(!ammoRead(ptr,w,sizeof(w)))continue;
+            if(w[1]!=0x004B7394||w[2]!=0x00424B7C)continue;
+            if(w[0]!=0x00447FA0){
+                U stateTable=0;
+                if(!ammoRead(ptr+0xF0,&stateTable,4)||stateTable!=0x0044CCCC)continue;
+            }
+            ++hits;
+            if(std::find(dumped.begin(),dumped.end(),ptr)!=dumped.end())continue;
+            if(dumped.size()>=320){++omitted;continue;}
+            dump(ptr,"HEAP");
+        }
+    }
+    out+="PAGES="+std::to_string(pages)+" HEADER_HITS="+std::to_string(hits)+
+         " DUMPED="+std::to_string(dumped.size())+" OMITTED="+std::to_string(omitted)+"\n";
+    if(!tableSave(path,out)){MessageBox("TXT保存失敗。")();return;}
+    MessageBox("甲板の弾：TXT保存成功\n"+filename+
+        "\n候補："+std::to_string(dumped.size())+"\n読み取りのみ")();
 }
 
 // v0.5.3: trial +0x1F0 vertical velocity candidate, not the recomputed +0x60 delta.
@@ -4744,6 +4838,7 @@ int main(void) {
     *enemyShip += new MenuEntry("自動装填：弾の状態をTXT保存（読取のみ）",nullptr,ammoSnapshot);
     *enemyShip += new MenuEntry("弾の軌道：記録開始（読取のみ）",nullptr,ammoTraceStart);
     *enemyShip += new MenuEntry("弾の軌道：記録を終了・TXT保存",nullptr,ammoTraceSave);
+    *enemyShip += new MenuEntry("甲板の弾：全体検索・TXT保存（読取のみ）",nullptr,ammoDeckSave);
     ammoRunner=new MenuEntry("弾の軌道記録処理（操作不要）",ammoTraceRun);
     *enemyShip += ammoRunner;
     *enemyShip += new MenuEntry("弾の飛距離：横速度設定（試作）",nullptr,ammoBoostSpeed);
