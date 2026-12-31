@@ -4995,7 +4995,9 @@ void specialAutoRun(MenuEntry *e){
 // function on the game update thread. Keep abilities OFF during this test.
 struct SmokeProbe {
     bool patched=false, fault=false;
-    bool colourOnly=false,combined=false,colourActive=false;
+    bool colourOnly=false,combined=false,colourActive=false,viewOnly=false;
+    U viewScene=0,viewObject=0,viewOwner=0,viewTarget=0,viewCalls=0,viewTimer=0,viewEndTimer=0;
+    U viewCheck=0;
     U eruption=0;
     U colourModels[8]={},colourCalls=0,colourCheck=0;
     U root=0,q=0,manager=0,ticks=0;
@@ -5158,10 +5160,78 @@ static void colourUpdate(void *self){
         else if(smoke.colourCalls==4&&smoke.done==3)smoke.state=3;
     }
 }
+// Only the already observed view controller, its existing owner and
+// its child effect state. Never replace the owner or camera pointer.
+static bool viewRefs(bool capture){
+    smoke.viewCheck=1;
+    U root=0,scene=0,view=0,owner=0,target=0,v=0;
+    if(!reflectReadGlobal(0x004D5BFC,root)||!smokeRead(root,v)||v!=0x0042D048||
+       !smokeRead(root+0x2C,scene)||!smokeRead(scene,v)||v!=root||
+       !smokeRead(scene+0x3C,view)||!smokeRead(view,v)||v!=0x004308E8)return false;
+    smoke.viewCheck=2;
+    if(!smokeRead(view+4,owner)||!smokeRead(view+0x10,target)||
+       !smokeRead(target,v)||v!=0x0042AC84||
+       !colourWritable(target+4,0x14))return false;
+    if(owner&&(!smokeRead(owner,v)||v!=0x00435CF4))return false;
+    if(!capture&&(scene!=smoke.viewScene||view!=smoke.viewObject||
+        owner!=smoke.viewOwner||target!=smoke.viewTarget))return false;
+    smoke.viewCheck=3;
+    if(capture){
+        for(U off:{4u,8u,12u,16u,20u}){
+            if(!smokeRead(target+off,v))return false;
+            if(off==16){if(int32_t(v)>0)return false;}
+            else if(v!=0&&v!=0x80000000)return false;
+        }
+        smoke.viewScene=scene;smoke.viewObject=view;smoke.viewOwner=owner;smoke.viewTarget=target;
+    }
+    smoke.viewCheck=4;
+    return true;
+}
+static void viewUpdate(){
+    if(smoke.state==1){
+        smoke.state=4;
+        if(!smokeLive()||!viewRefs(false))return;
+        // Native wrapper checks this argument against the current owner.
+        // Use its live value; do not alter game ownership state.
+        for(U off:{4u,8u,12u,16u,20u}){
+            U v=0;if(!smokeRead(smoke.viewTarget+off,v))return;
+            if(off==16){if(int32_t(v)>0)return;}
+            else if(v!=0&&v!=0x80000000)return;
+        }
+        U owner=smoke.viewOwner;
+        smoke.state=5;
+        using View=void(*)(void*,U,U,const void*,const U*);
+        // A single native default visual pulse. No looped calls and
+        // no arbitrary changes to the view/controller data.
+        reinterpret_cast<View>(uintptr_t(0x0029C1C4))(
+            reinterpret_cast<void*>(uintptr_t(smoke.viewObject)),45,0,nullptr,&owner);
+        ++smoke.viewCalls;
+        if(!smokeRead(smoke.viewTarget+16,smoke.viewTimer)||smoke.viewTimer!=45)return;
+        smoke.ticks=0;smoke.state=2;
+    }else if(smoke.state==2){
+        if(++smoke.ticks<120)return;
+        if(!smokeLive()){if(smoke.ticks>=150)smoke.state=5;return;}
+        smoke.state=5;
+        if(!viewRefs(false)||!smokeRead(smoke.viewTarget+16,smoke.viewEndTimer))return;
+        // Do not clear a potentially newer pulse. Only clear if the old
+        // duration has expired, and the original object/owner still match.
+        if(int32_t(smoke.viewEndTimer)>0)return;
+        using Clear=void(*)(void*);
+        reinterpret_cast<Clear>(uintptr_t(0x001CE04C))(
+            reinterpret_cast<void*>(uintptr_t(smoke.viewTarget)));
+        ++smoke.viewCalls;
+        for(U off:{4u,8u,12u,16u,20u}){
+            U v=0;if(!smokeRead(smoke.viewTarget+off,v)||
+                (v!=0&&v!=0x80000000))return;
+        }
+        smoke.state=3;
+    }
+}
 static void smokeUpdate(void *self){
     using Update=void(*)(void*);
     reinterpret_cast<Update>(uintptr_t(SMOKE_ORIGINAL))(self);
     if(uintptr_t(self)!=ship::SHIP_PLAYER)return;
+    if(smoke.viewOnly){viewUpdate();return;}
     if(smoke.colourOnly){colourUpdate(self);return;}
     using Create=void(*)(U*,void*,U,U,const void*);
     if(smoke.state==1){
@@ -5285,7 +5355,7 @@ static bool colourCodeGuard(){
     }
     return true;
 }
-static void smokeBegin(bool colour,bool combined=false){
+static void smokeBegin(bool colour,bool combined=false,bool view=false){
     if(smoke.patched||smoke.fault){MessageBox("先に演出の終了操作を行ってください。異常時は再起動。")();return;}
     if(specialAutoEnabled||specialAutoFault||ammoBoost.active||reflectTrial.active||ammoTrace.active||
        !nameDiagnosticReady(false)){MessageBox("能力自動・個別能力・記録をすべてOFFにしてください。")();return;}
@@ -5301,7 +5371,22 @@ static void smokeBegin(bool colour,bool combined=false){
             }
         }
     }
-    std::string prompt=combined?
+    if(view){
+        const U checks[][2]={
+            {0x0018B500,0xE590002C},{0x0018B504,0xE590703C},{0x0018B920,0x004D5BFC},
+            {0x0029C1C4,0xE92D0030},{0x0029C1D0,0xE59CC000},
+            {0x0029C1E8,0xEAFCC7A0},{0x001CE070,0xE5801010},
+            {0x001CE078,0xE5C02014},{0x001CE04C,0xE3A01000},
+            {0x001CE054,0xE5801010},{0x001CE064,0xED800A03}
+        };
+        for(const auto &c:checks){
+            U v=0;if(!ship::nativeWord(codeMemory,c[0],v)||v!=c[1]){
+                MessageBox("視点処理の命令が一致しません。変更なし。")();return;
+            }
+        }
+    }
+    std::string prompt=view?
+        "実験：視点効果の候補を1回だけ短時間呼び出します。煙・色・ダメージなし。":combined?
         "実験：白煙→黒煙→橙色の煙・怒りマーク・船体赤色化を連動し、反撃時の煙を1回だけ試して解除します。反撃ダメージ・カメラなし。":colour?
         "実験：船体の色のみ 段階1→2→3→0。約120更新ごとに切り替えます。":
         "実験：味方船に白煙→黒煙→橙色の煙と怒りマーク1→2→3個を表示し、約120更新ごとに切替・最後に解除します。";
@@ -5317,7 +5402,11 @@ static void smokeBegin(bool colour,bool combined=false){
        !ship::eq(memory,manager,0x00423634)){
         MessageBox("敵専用船を味方にした通常戦闘中に実行。変更なし。")();return;
     }
-    smoke.colourOnly=colour;smoke.combined=combined;smoke.colourActive=false;
+    smoke.colourOnly=colour;smoke.combined=combined;smoke.colourActive=false;smoke.viewOnly=view;
+    smoke.viewCalls=smoke.viewTimer=smoke.viewEndTimer=smoke.viewCheck=0;
+    if(view&&!viewRefs(true)){
+        MessageBox("視点試験：参照・待機状態を確認できません。変更なし。\n確認段階："+std::to_string(smoke.viewCheck))();return;
+    }
     smoke.colourCalls=smoke.colourCheck=smoke.eruption=0;
     if((colour||combined)&&!colourModelRefs(true)){
         MessageBox("色試験：モデル確認不可。変更なし。\n確認段階："+std::to_string(smoke.colourCheck))();return;
@@ -5336,12 +5425,13 @@ static void smokeBegin(bool colour,bool combined=false){
         smoke.state=4;smokeRestore();smoke.fault=true;
         MessageBox("試験の準備に失敗。セーブせず再起動してください。")();return;
     }
-    MessageBox(std::string(combined?"反撃演出連動：試験待ち。":colour?"船体の色：試験待ち。":"煙・怒り3段階：試験待ち。")+
-        "\nメニューを閉じ、攻撃せず40秒程度待ってから状態確認・終了を開いてください。")();
+    MessageBox(std::string(view?"視点：試験待ち。":combined?"反撃演出連動：試験待ち。":colour?"船体の色：試験待ち。":"煙・怒り3段階：試験待ち。")+
+        (view?"\nメニューを閉じ、攻撃せず10秒程度待ってから状態確認・終了を開いてください。":"\nメニューを閉じ、攻撃せず40秒程度待ってから状態確認・終了を開いてください。"))();
 }
 void smokeStart(MenuEntry*){smokeBegin(false);}
 void colourStart(MenuEntry*){smokeBegin(true);}
 void combinedStart(MenuEntry*){smokeBegin(false,true);}
+void viewStart(MenuEntry*){smokeBegin(false,false,true);}
 void smokeReport(MenuEntry*){
     U n=smoke.state;
     bool running=n==2||n==6||n==7||n==8||n==9||n==10;
@@ -5352,6 +5442,16 @@ void smokeReport(MenuEntry*){
     if(n==1){smoke.state=4;n=4;}
     bool restored=smokeRestore();
     if(n==5||!restored)smoke.fault=true;
+    if(smoke.viewOnly){
+        std::string msg="視点試験の状態："+std::to_string(n)+
+            "\n参照確認："+std::to_string(smoke.viewCheck)+" / 4"+
+            "\n開始時間："+std::to_string(smoke.viewTimer)+
+            "\n終了時間："+std::to_string(int32_t(smoke.viewEndTimer))+
+            "\n処理呼出："+std::to_string(smoke.viewCalls)+" / 2"+
+            "\n試験終了："+(restored?std::string("復元済み"):std::string("復元失敗"))+
+            "\n状態3=解除確認 / 5=要確認\nセーブせずゲームを再起動してください。";
+        MessageBox box(msg);box();return;
+    }
     if(smoke.colourOnly){
         std::string msg="色試験の状態："+std::to_string(n)+
             "\n完了段階："+std::to_string(smoke.done)+" / 3"+
@@ -5644,7 +5744,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,7,5,"Ship Stats JP - test (v0.7.5)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,7,6,"Ship Stats JP - test (v0.7.6)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -5680,6 +5780,7 @@ int main(void) {
     *shipDiag += new MenuEntry("演出試験：状態確認・終了",nullptr,smokeReport);
     *shipDiag += new MenuEntry("反撃演出：船体の色処理をTXT保存（読取のみ）",nullptr,stageColourExport);
     *shipDiag += new MenuEntry("反撃演出：視点の参照をTXT保存（読取のみ）",nullptr,counterViewExport);
+    *shipDiag += new MenuEntry("反撃演出：視点効果を1回試す（実験）",nullptr,viewStart);
     *shipDiag += new MenuEntry("自動装填：弾の状態をTXT保存（読取のみ）",nullptr,ammoSnapshot);
     *shipDiag += new MenuEntry("弾の軌道：記録開始（読取のみ）",nullptr,ammoTraceStart);
     *shipDiag += new MenuEntry("弾の軌道：記録を終了・TXT保存",nullptr,ammoTraceSave);
