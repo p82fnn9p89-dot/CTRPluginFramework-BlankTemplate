@@ -4995,6 +4995,8 @@ void specialAutoRun(MenuEntry *e){
 // function on the game update thread. Keep abilities OFF during this test.
 struct SmokeProbe {
     bool patched=false, fault=false;
+    bool colourOnly=false;
+    U colourModels[8]={},colourCalls=0,colourCheck=0;
     U root=0,q=0,manager=0,ticks=0;
     volatile U state=0; // 1 armed, 2 running, 3 cleaned, 4 refused, 5 uncertain
     U effects[4][2]={};
@@ -5077,10 +5079,85 @@ static void smokeCreateStage(void *self){
         reinterpret_cast<const void*>(uintptr_t(0x003F9E18)));
     smoke.ticks=0;smoke.state=6;
 }
+// Check the live player model references and the native material traversal
+// before calling the stage helper. No arbitrary colour values are written.
+static bool colourWritable(U a,U size){
+    uint64_t e=uint64_t(a)+size;
+    if((a&3)||!((a>=0x08000000&&e<=0x10000000)||
+                 (a>=0x14000000&&e<=0x1C000000)))return false;
+    MemInfo info;PageInfo page;
+    return R_SUCCEEDED(svcQueryMemory(&info,&page,a))&&
+        (static_cast<U>(info.perm)&3)==3&&a>=info.base_addr&&
+        e<=uint64_t(info.base_addr)+info.size;
+}
+static bool colourModelRefs(bool capture){
+    smoke.colourCheck=1;
+    for(U i=0;i<8;++i){
+        U p=0;
+        if(!smokeRead(ship::SHIP_PLAYER+4+i*4,p)||!p)return false;
+        if(capture)smoke.colourModels[i]=p;
+        else if(smoke.colourModels[i]!=p)return false;
+    }
+    smoke.colourCheck=2;
+    for(U i=0;i<4;++i){
+        U resource=smoke.colourModels[i*2],obj=smoke.colourModels[i*2+1];
+        U cls=0,ref=0,begin=0,end=0;
+        if(!smokeRead(resource,cls)||cls!=0x004205E8||
+           !smokeRead(obj+4,ref)||ref!=resource||
+           !smokeRead(obj+0xC,begin)||!smokeRead(obj+0x10,end)||
+           end<=begin||(end-begin)%4||(end-begin)/4>64)return false;
+        // The native count helper returns no more than three entries.
+        // Check the actual list entries that could be traversed.
+        U count=std::min<U>((end-begin)/4,3);
+        for(U j=0;j<count;++j){
+            smoke.colourCheck=3;
+            U entry=0,model=0,mb=0,me=0;
+            if(!smokeRead(begin+j*4,entry)||!entry||
+               !smokeRead(entry+0xC,model)||!model||
+               !smokeRead(model+0x164,mb)||!smokeRead(model+0x168,me)||
+               me<mb||(me-mb)%4||(me-mb)/4>256)return false;
+            for(U k=0;k<(me-mb)/4;++k){
+                U material=0,data=0;
+                smoke.colourCheck=4;
+                if(!smokeRead(mb+4*k,material)||!material||
+                   !smokeRead(material+0x30,data)||!data||
+                   !colourWritable(data+0x74,16)||!colourWritable(data+0xE8,4))return false;
+            }
+        }
+    }
+    smoke.colourCheck=5;
+    return true;
+}
+static bool colourApply(void *self,U stage){
+    if(stage>3||!smokeLive()||!colourModelRefs(false))return false;
+    using Apply=void(*)(void*,U);
+    reinterpret_cast<Apply>(uintptr_t(0x0027D964))(self,stage);
+    ++smoke.colourCalls;
+    return true;
+}
+static void colourUpdate(void *self){
+    if(smoke.state==1){
+        smoke.state=4;
+        if(!smokeLive())return;
+        smoke.state=5;
+        if(!colourApply(self,1))return;
+        smoke.stage=1;smoke.done=1;smoke.ticks=0;smoke.state=2;
+    }else if(smoke.state==2){
+        if(++smoke.ticks<120)return;
+        if(!smokeLive()){if(smoke.ticks>=150)smoke.state=5;return;}
+        smoke.state=5;
+        U next=smoke.stage<3?smoke.stage+1:0;
+        if(!colourApply(self,next))return;
+        smoke.stage=next;smoke.ticks=0;
+        if(next){smoke.done=next;smoke.state=2;}
+        else if(smoke.colourCalls==4&&smoke.done==3)smoke.state=3;
+    }
+}
 static void smokeUpdate(void *self){
     using Update=void(*)(void*);
     reinterpret_cast<Update>(uintptr_t(SMOKE_ORIGINAL))(self);
     if(uintptr_t(self)!=ship::SHIP_PLAYER)return;
+    if(smoke.colourOnly){colourUpdate(self);return;}
     using Create=void(*)(U*,void*,U,U,const void*);
     if(smoke.state==1){
         smoke.state=4;
@@ -5155,14 +5232,35 @@ static bool smokeCodeGuard(){
     for(const auto &p:checks){U v=0;if(!ship::nativeWord(codeMemory,p[0],v)||v!=p[1])return false;}
     return true;
 }
-void smokeStart(MenuEntry*){
+static bool colourCodeGuard(){
+    const U check[][2]={
+        {0x0027D964,0xE92D4070},{0x0027D988,0xEB010779},
+        {0x0027DA08,0xEAFB849C},{0x0027DA0C,0x004C0728},
+        {0x0027DA10,0x004E18FC},{0x002BF774,0xE5901000},
+        {0x0015EC80,0xE92D4FF0},{0x0015EC94,0xE08B018A},
+        {0x0015ECB0,0xEB04D6B2},{0x00294780,0xE92D4070},
+        {0x0015ECC8,0xEB04D745},{0x002949E4,0xE280000C},
+        {0x0015ECF8,0xE5900164},{0x0015ED10,0xE88E100E},
+        {0x0015ED14,0xEB04D220},{0x0015ED20,0xE58500C4},
+        {0x0015ED48,0x3AFFFFD1},{0x0029359C,0xED9F0A3C}
+    };
+    for(const auto &c:check){
+        U v=0;if(!ship::nativeWord(codeMemory,c[0],v)||v!=c[1])return false;
+    }
+    return true;
+}
+static void smokeBegin(bool colour){
     if(smoke.patched||smoke.fault){MessageBox("先に演出の終了操作を行ってください。異常時は再起動。")();return;}
     if(specialAutoEnabled||specialAutoFault||ammoBoost.active||reflectTrial.active||ammoTrace.active||
        !nameDiagnosticReady(false)){MessageBox("能力自動・個別能力・記録をすべてOFFにしてください。")();return;}
-    if(!smokeCodeGuard()||!specialCodeGuard()){
+    if(!smokeCodeGuard()||!specialCodeGuard()||(colour&&!colourCodeGuard())){
         MessageBox("演出の確認済み命令と不一致。変更なし。")();return;
     }
-    if(!MessageBox("実験：味方船に白煙→黒煙→橙色の煙と怒りマーク1→2→3個を表示し、約120更新ごとに切替・最後に解除します。\nゲームの内部処理を使用するため停止・クラッシュの可能性があります。\nセーブせず、通常の敵との戦闘で試しますか？",DialogType::DialogYesNo)())return;
+    std::string prompt=colour?
+        "実験：船体の色のみ 段階1→2→3→0。約120更新ごとに切り替えます。":
+        "実験：味方船に白煙→黒煙→橙色の煙と怒りマーク1→2→3個を表示し、約120更新ごとに切替・最後に解除します。";
+    prompt+="\nゲームの内部処理を使用するため停止・クラッシュの可能性があります。\nセーブせず、通常の敵との戦闘で試しますか？";
+    if(!MessageBox(prompt,DialogType::DialogYesNo)())return;
     U root=0,q=0,manager=0,pending=0,rate=0;
     ship::ReflectSnapshot s;
     if(!nameDiagnosticReady(false)||!smokeCodeGuard()||!reflectRoots(root,q)||
@@ -5172,6 +5270,10 @@ void smokeStart(MenuEntry*){
        !reflectReadGlobal(0x004D5BAC,manager)||!ship::reflectRam(manager,0x40)||
        !ship::eq(memory,manager,0x00423634)){
         MessageBox("敵専用船を味方にした通常戦闘中に実行。変更なし。")();return;
+    }
+    smoke.colourOnly=colour;smoke.colourCalls=smoke.colourCheck=0;
+    if(colour&&!colourModelRefs(true)){
+        MessageBox("色試験：モデル確認不可。変更なし。\n確認段階："+std::to_string(smoke.colourCheck))();return;
     }
     smoke.root=root;smoke.q=q;smoke.manager=manager;smoke.battle=s;smoke.ticks=0;
     smoke.created=smoke.released=smoke.stage=smoke.done=0;smoke.failedSlot=0xFFFFFFFF;
@@ -5187,8 +5289,11 @@ void smokeStart(MenuEntry*){
         smoke.state=4;smokeRestore();smoke.fault=true;
         MessageBox("試験の準備に失敗。セーブせず再起動してください。")();return;
     }
-    MessageBox("煙・怒り3段階：試験待ち。\nメニューを閉じ、攻撃せず30秒程度待ってから状態確認・終了を開いてください。")();
+    MessageBox(std::string(colour?"船体の色：試験待ち。":"煙・怒り3段階：試験待ち。")+
+        "\nメニューを閉じ、攻撃せず30秒程度待ってから状態確認・終了を開いてください。")();
 }
+void smokeStart(MenuEntry*){smokeBegin(false);}
+void colourStart(MenuEntry*){smokeBegin(true);}
 void smokeReport(MenuEntry*){
     U n=smoke.state;
     bool running=n==2||n==6||n==7;
@@ -5199,6 +5304,16 @@ void smokeReport(MenuEntry*){
     if(n==1){smoke.state=4;n=4;}
     bool restored=smokeRestore();
     if(n==5||!restored)smoke.fault=true;
+    if(smoke.colourOnly){
+        std::string msg="色試験の状態："+std::to_string(n)+
+            "\n完了段階："+std::to_string(smoke.done)+" / 3"+
+            "\n現在段階："+std::to_string(smoke.stage)+
+            "\n色処理呼出："+std::to_string(smoke.colourCalls)+" / 4"+
+            "\nモデル確認："+std::to_string(smoke.colourCheck)+" / 5"+
+            "\n試験終了："+(restored?std::string("復元済み"):std::string("復元失敗"))+
+            "\n状態3＝段階0呼出済み（色は目視確認）\nセーブせず再起動してください。";
+        MessageBox box(msg);box();return;
+    }
     std::string msg="演出試験の状態："+std::to_string(n)+
         "\n完了段階："+std::to_string(smoke.done)+" / 3"+
         "\n生成確認："+std::to_string(smoke.created)+" / 解除呼出："+std::to_string(smoke.released)+
@@ -5393,7 +5508,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,7,2,"Ship Stats JP - test (v0.7.2)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,7,3,"Ship Stats JP - test (v0.7.3)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -5424,7 +5539,8 @@ int main(void) {
     *shipDiag += new MenuEntry("反撃演出：状態をTXT保存（読取のみ）",nullptr,specialEffectExport);
     *shipDiag += new MenuEntry("反撃演出：味方の演出環境を確認（読取のみ）",nullptr,specialEffectProbe);
     *shipDiag += new MenuEntry("煙・怒り3段階：試す（実験）",nullptr,smokeStart);
-    *shipDiag += new MenuEntry("煙・怒り3段階：状態確認・終了",nullptr,smokeReport);
+    *shipDiag += new MenuEntry("船体の色：3段階試す（実験）",nullptr,colourStart);
+    *shipDiag += new MenuEntry("演出試験：状態確認・終了",nullptr,smokeReport);
     *shipDiag += new MenuEntry("反撃演出：船体の色処理をTXT保存（読取のみ）",nullptr,stageColourExport);
     *shipDiag += new MenuEntry("自動装填：弾の状態をTXT保存（読取のみ）",nullptr,ammoSnapshot);
     *shipDiag += new MenuEntry("弾の軌道：記録開始（読取のみ）",nullptr,ammoTraceStart);
