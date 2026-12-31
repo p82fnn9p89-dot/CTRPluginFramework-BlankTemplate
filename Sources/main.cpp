@@ -5704,6 +5704,108 @@ static void counterViewExport(MenuEntry*){
     MessageBox("TXT保存成功\n"+filename+"\n読み取りのみ")();
 }
 
+// v0.7.8: upper-screen candidate diagnostic. No native call or patch.
+static void upperCameraExport(MenuEntry*){
+    if(!nameDiagnosticReady(false)||!specialCodeGuard()||!specialBattlePair()||
+       smoke.patched||smoke.fault||
+       !ship::eq(memory,ship::SHIP_PLAYER,ship::SHIP_NORMAL_TABLE)||
+       !ship::eq(memory,ship::SHIP_PARTS,ship::SPECIAL_PARTS)){
+        MessageBox("敵専用船を味方にした通常戦闘中に実行してください。演出試験は終了しておいてください。")();return;
+    }
+    const U checks[][2]={
+        {0x0018B6AC,0xEB03C860},{0x0018BB18,0xEB0461B4},
+        {0x0018BB24,0xEB0461CB},{0x0018BB50,0xEB04409B},
+        {0x0018B920,0x004D5BFC},{0x0027D834,0xE92D41F0},
+        {0x0027D88C,0xEAFF5BFF},{0x002A4258,0xE92D41F0}
+    };
+    for(const auto &c:checks){
+        U w=0;if(!ship::nativeWord(codeMemory,c[0],w)||w!=c[1]){
+            MessageBox("関連命令が確認済みの値と違います。診断中止。")();return;
+        }
+    }
+    U root=0,v=0,scene=0,lower=0;
+    if(!reflectReadGlobal(0x004D5BFC,root)||!smokeRead(root,v)||v!=0x0042D048||
+       !smokeRead(root+0x2C,scene)||!smokeRead(scene+0x3C,lower)||
+       !smokeRead(lower,v)||v!=0x004308E8){
+        MessageBox("戦闘画面の参照を確認できません。診断中止。")();return;
+    }
+    std::string path,filename;
+    for(unsigned i=0;i<100;++i){
+        char n[40];std::snprintf(n,sizeof(n),"ship_camera_%02u.txt",i);
+        filename=n;path="/luma/plugins/000400000005C300/"+filename;
+        int e=File::Exists(path);if(e==0)break;
+        if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}
+        path.clear();
+    }
+    if(path.empty()){MessageBox("出力先が満杯です。")();return;}
+    unsigned unread=0;
+    std::string out="Slime MoriMori 3 JP v0.7.8 - upper screen candidates, read only\nGUARDS_OK=1\n";
+    out+="ROOT="+hex8(root)+" LOWER_SCENE="+hex8(scene)+" LOWER_VIEW="+hex8(lower)+"\n";
+    std::vector<U> seen,vtables,methods,parents;
+    auto dump=[&](U p,U size){
+        U first=0;
+        if(seen.size()>=30||!smokeRead(p,first)||
+           std::find(seen.begin(),seen.end(),p)!=seen.end())return false;
+        seen.push_back(p);
+        out+="\nRAM BASE="+hex8(p)+" SIZE="+hex8(size)+"\n";
+        for(U off=0;off<size;off+=4){
+            U w=0;bool ok=smokeRead(p+off,w);if(!ok)++unread;
+            if(off%16==0)out+=hex8(p+off)+":";
+            out+=" "+(ok?hex8(w):std::string("????????"));
+            if(off%16==12||off+4==size)out+="\n";
+        }
+        if(first>=0x00410000&&first<0x004B7300&&!(first&3)&&
+           std::find(vtables.begin(),vtables.end(),first)==vtables.end())vtables.push_back(first);
+        return true;
+    };
+    dump(root,0xC4);
+    // Siblings of the known lower-screen view, including scene/control references.
+    for(U off:{0x18u,0x1Cu,0x24u,0x34u,0x3Cu,0x4Cu,0x50u,0x54u,0x58u,0x5Cu,0x60u,0x64u}){
+        U p=0;
+        if(smokeRead(root+off,p)){
+            out+="ROOT_SLOT "+hex8(off)+" -> "+hex8(p)+"\n";
+            if(dump(p,0x100))parents.push_back(p);
+        }
+    }
+    // At most one further level, only objects with plausible static vtables.
+    for(U p:parents){
+        for(U off=4;off<0x60&&seen.size()<24;off+=4){
+            U q=0,w=0;
+            if(!smokeRead(p+off,q)||!smokeRead(q,w)||w<0x00410000||
+               w>=0x004B7300||(w&3))continue;
+            out+="CHILD "+hex8(p+off)+" -> "+hex8(q)+"\n";
+            dump(q,0x80);
+        }
+    }
+    // Remaining counter dispatch targets: inspect only, never invoke.
+    for(U a:{0x004D5BE8u,0x004D5C20u,0x004D5C10u}){
+        U p=0;if(reflectReadGlobal(a,p)){
+            out+="GLOBAL "+hex8(a)+" -> "+hex8(p)+"\n";
+            dump(p,0x100);
+        }
+    }
+    for(U a:{0x00254890u,0x002BA5C4u,0x002A52F0u,0x00287968u,
+             0x0028055Cu,0x002BE854u,0x001F1D10u,0x001F2CD0u}){
+        specialCodeWindow(out,a,0x240,unread);
+    }
+    for(U t:vtables){
+        specialCodeWindow(out,t,0x40,unread);
+        if(t==0x0042D048)continue;
+        for(U off=0;off<0x30&&methods.size()<36;off+=4){
+            U p=0;
+            if(!ship::nativeWord(codeMemory,t+off,p)||p<0x00100000||
+               p>0x003F6E00||(p&3)||std::find(methods.begin(),methods.end(),p)!=methods.end())continue;
+            methods.push_back(p);
+            out+="METHOD "+hex8(t+off)+" -> "+hex8(p)+"\n";
+            specialCodeWindow(out,p,0x180,unread);
+        }
+    }
+    out+="OBJECTS="+std::to_string(seen.size())+" METHODS="+std::to_string(methods.size())+
+         "\nUNREAD_WORDS="+std::to_string(unread)+"\n";
+    if(!tableSave(path,out)){MessageBox("TXT保存失敗。")();return;}
+    MessageBox("TXT保存成功\n"+filename+"\n読み取りのみ")();
+}
+
 static std::string hex16(uint16_t v) {
     char buf[8]; std::snprintf(buf,sizeof(buf),"%04X",unsigned(v)); return std::string(buf);
 }
@@ -5818,7 +5920,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,7,7,"Ship Stats JP - test (v0.7.7)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,7,8,"Ship Stats JP - test (v0.7.8)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -5856,6 +5958,7 @@ int main(void) {
     *shipDiag += new MenuEntry("反撃演出：視点の参照をTXT保存（読取のみ）",nullptr,counterViewExport);
     *shipDiag += new MenuEntry("反撃演出：下画面の揺れを1回試す（実験）",nullptr,viewStart);
     *shipDiag += new MenuEntry("反撃演出：船の特殊動作を1回試す（実験）",nullptr,motionStart);
+    *shipDiag += new MenuEntry("反撃演出：上画面の参照をTXT保存（読取のみ）",nullptr,upperCameraExport);
     *shipDiag += new MenuEntry("自動装填：弾の状態をTXT保存（読取のみ）",nullptr,ammoSnapshot);
     *shipDiag += new MenuEntry("弾の軌道：記録開始（読取のみ）",nullptr,ammoTraceStart);
     *shipDiag += new MenuEntry("弾の軌道：記録を終了・TXT保存",nullptr,ammoTraceSave);
