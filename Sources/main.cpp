@@ -4999,6 +4999,7 @@ struct SmokeProbe {
     volatile U state=0; // 1 armed, 2 running, 3 cleaned, 4 refused, 5 uncertain
     U handle[2]={0,0xFFFFFFFF},mark[2]={0,0xFFFFFFFF};
     U created=0,released=0,serial[2]={0xFFFFFFFF,0xFFFFFFFF};
+    U instance[2]={},check[2]={};
     ship::ReflectSnapshot battle;
 };
 static SmokeProbe smoke;
@@ -5015,45 +5016,66 @@ static bool smokeLive(){
 }
 // ARM ldr [r5,#0x148] uses the low 12-bit immediate.
 // v0.6.8 misread the register field as an extra address digit.
-static bool smokeHandleLive(const U *h,U *observed=nullptr){
+// Native effects can use heap allocations beyond the narrow battle-
+// object range. Only two words are read, via returned pointers, with an
+// independent readable-mapping check. No new write range is introduced.
+static bool smokeRead(U a,U &v){
+    uint64_t e=uint64_t(a)+4;
+    if((a&3)||!((a>=0x08000000&&e<=0x10000000)||
+                    (a>=0x14000000&&e<=0x1C000000)))return false;
+    MemInfo info;PageInfo page;
+    if(R_FAILED(svcQueryMemory(&info,&page,a))||
+       !(static_cast<U>(info.perm)&MEMPERM_READ)||a<info.base_addr||
+       e>uint64_t(info.base_addr)+info.size)return false;
+    std::memcpy(&v,reinterpret_cast<const void*>(uintptr_t(a)),4);
+    return true;
+}
+static bool smokeHandleLive(const U *h,U index){
     U instance=0,serial=0xFFFFFFFF;
-    bool ok=ship::reflectRam(h[0],0x10)&&
-        memory.read(h[0]+0xC,instance)&&
-        ship::reflectRam(instance,0x14C)&&
-        memory.read(instance+0x148,serial);
-    if(observed)*observed=serial;
-    return ok&&serial==h[1];
+    smoke.check[index]=1;smoke.instance[index]=0;smoke.serial[index]=0xFFFFFFFF;
+    if(!h[0]||h[1]==0xFFFFFFFF||uint64_t(h[0])+0x10>0xFFFFFFFFULL||
+       !smokeRead(h[0]+0xC,instance))return false;
+    smoke.instance[index]=instance;smoke.check[index]=2;
+    if(!instance||uint64_t(instance)+0x14C>0xFFFFFFFFULL||
+       !smokeRead(instance+0x148,serial))return false;
+    smoke.serial[index]=serial;smoke.check[index]=3;
+    return serial==h[1];
 }
 static void smokeUpdate(void *self){
     using Update=void(*)(void*);
     reinterpret_cast<Update>(uintptr_t(SMOKE_ORIGINAL))(self);
     if(uintptr_t(self)!=ship::SHIP_PLAYER)return;
+    using Create=void(*)(U*,void*,U,U,const void*);
+    auto create=reinterpret_cast<Create>(uintptr_t(0x002A4B24));
     if(smoke.state==1){
         smoke.state=4;
         if(!smokeLive())return;
-        using Create=void(*)(U*,void*,U,U,const void*);
-        auto create=reinterpret_cast<Create>(uintptr_t(0x002A4B24));
         smoke.handle[0]=0;smoke.handle[1]=0xFFFFFFFF;
         smoke.mark[0]=0;smoke.mark[1]=0xFFFFFFFF;
         create(smoke.handle,self,0x89,2,reinterpret_cast<const void*>(uintptr_t(0x003F9E18)));
-        if(!smokeHandleLive(smoke.handle,&smoke.serial[0])){
-            smoke.state=5;return;
+        // Do not repeat creation. Allow a few native updates for allocation.
+        smoke.ticks=0;smoke.state=6;
+    }else if(smoke.state==6){
+        if(!smokeLive()){smoke.state=5;return;}
+        if(!smokeHandleLive(smoke.handle,0)){
+            if(++smoke.ticks>=8)smoke.state=5;
+            return;
         }
         smoke.created|=1;
-        // Same common attachment routine; first confirmed anger mark.
-        if(smokeLive()){
-            create(smoke.mark,self,0x8D,2,reinterpret_cast<const void*>(uintptr_t(0x0045937A)));
-            if(smokeHandleLive(smoke.mark,&smoke.serial[1]))smoke.created|=2;
-        }
+        smoke.state=5; // guard against a repeated native call
+        create(smoke.mark,self,0x8D,2,reinterpret_cast<const void*>(uintptr_t(0x0045937A)));
         smoke.ticks=0;smoke.state=2;
-    }else if(smoke.state==2&&++smoke.ticks>=120){
+    }else if(smoke.state==2){
+        ++smoke.ticks;
+        if(smoke.ticks<=8&&!(smoke.created&2)&&smokeLive()&&smokeHandleLive(smoke.mark,1))
+            smoke.created|=2;
+        if(smoke.ticks<120)return;
         if(!smokeLive()){if(smoke.ticks>=150)smoke.state=5;return;}
-        smoke.state=5; // do not retry a native release
+        smoke.state=5;
         using Release=void(*)(void*,U,U*);
         auto release=reinterpret_cast<Release>(uintptr_t(0x002A4984));
-        // Release only independently verified handles, in reverse creation order.
-        if((smoke.created&2)&&smokeHandleLive(smoke.mark)){release(self,2,smoke.mark);smoke.released|=2;}
-        if((smoke.created&1)&&smokeHandleLive(smoke.handle)){release(self,2,smoke.handle);smoke.released|=1;}
+        if((smoke.created&2)&&smokeHandleLive(smoke.mark,1)){release(self,2,smoke.mark);smoke.released|=2;}
+        if((smoke.created&1)&&smokeHandleLive(smoke.handle,0)){release(self,2,smoke.handle);smoke.released|=1;}
         if(smoke.created==3&&smoke.released==3)smoke.state=3;
     }
 }
@@ -5103,6 +5125,7 @@ void smokeStart(MenuEntry*){
     }
     smoke.root=root;smoke.q=q;smoke.manager=manager;smoke.battle=s;smoke.ticks=0;
     smoke.created=smoke.released=0;smoke.serial[0]=smoke.serial[1]=0xFFFFFFFF;
+    smoke.check[0]=smoke.check[1]=smoke.instance[0]=smoke.instance[1]=0;
     smoke.state=1;smoke.patched=true;
     U current=0;
     if(!Process::Patch(SMOKE_SLOT,smokeCallback())||
@@ -5114,16 +5137,18 @@ void smokeStart(MenuEntry*){
 }
 void smokeReport(MenuEntry*){
     U n=smoke.state;
-    if(n==2&&smokeLive()){MessageBox("白煙の解除待ち。メニューを閉じて数秒待ってください。")();return;}
-    if(n==2){smoke.state=5;n=5;}
+    if((n==2||n==6)&&smokeLive()){MessageBox("演出確認・解除待ち。メニューを閉じて数秒待ってください。")();return;}
+    if(n==2||n==6){smoke.state=5;n=5;}
     if(n==1)smoke.state=4;
     bool restored=smokeRestore();
     if(n==5)smoke.fault=true;
     std::string msg="演出試験の状態："+std::to_string(n)+
         "\n生成参照："+hex8(smoke.handle[0])+
         "\n白煙ID："+hex8(smoke.handle[1])+" / 照合："+hex8(smoke.serial[0])+
+        "\n白煙実体："+hex8(smoke.instance[0])+" / 段階："+std::to_string(smoke.check[0])+
         "\n怒り参照："+hex8(smoke.mark[0])+
         "\n怒りID："+hex8(smoke.mark[1])+" / 照合："+hex8(smoke.serial[1])+
+        "\n怒り実体："+hex8(smoke.instance[1])+" / 段階："+std::to_string(smoke.check[1])+
         "\n生成確認："+std::to_string(smoke.created)+" / 解除呼出："+std::to_string(smoke.released)+
         "\n試験終了："+(restored?std::string("復元済み"):std::string("復元失敗"));
     msg+="\n各値 1=白煙 / 2=怒り / 3=両方\n状態3=両方解除呼出 / 5=要確認\nセーブせずゲームを再起動してください。";
@@ -5244,7 +5269,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,6,9,"Ship Stats JP - test (v0.6.9)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,7,0,"Ship Stats JP - test (v0.7.0)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
