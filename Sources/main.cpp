@@ -2164,6 +2164,7 @@ struct Engine {
 // No direct HP writes, native calls, code patches or object extensions.
 struct ReflectSnapshot {
     U root=0,side[2]={},model[2]={},instance[2]={};
+    U type[2]={};
     U hp[2]={},max[2]={},hits=0;
 };
 enum ReflectRead { ReflectInvalid, ReflectWait, ReflectReady };
@@ -2199,7 +2200,11 @@ static ReflectRead reflectRead(Memory &m,U root,ReflectSnapshot &s,bool allowZer
         U flag=0,hp=0,mirror=0,max=0;
         ReflectWindow<0xE4> shipData(m,base);
         ReflectWindow<8> hpData(m,s.side[i]+0x11C);
-        if(!shipData.eq(0,SHIP_NORMAL_TABLE)||!shipData.eq(0x2C,0x08151190)||
+        // The player still uses the normal runtime class, even with the
+        // special hull. Only the enemy may use the verified special class.
+        if(!shipData.read(0,s.type[i])||
+           (i==0?s.type[i]!=SHIP_NORMAL_TABLE:!shipClass(s.type[i]))||
+           !shipData.eq(0x2C,0x08151190)||
            !shipData.eq(0x50,peer)||!shipData.read(0x4C,flag)||((flag>>8)&0xFF)!=i||
            !shipData.read(4,s.model[i])||!reflectRam(s.model[i],4)||
            !shipData.read(0x58,s.instance[i])||
@@ -2215,6 +2220,7 @@ static ReflectRead reflectRead(Memory &m,U root,ReflectSnapshot &s,bool allowZer
 }
 static bool reflectSameBattle(const ReflectSnapshot &a,const ReflectSnapshot &b) {
     return a.root==b.root&&a.side[0]==b.side[0]&&a.side[1]==b.side[1]&&
+        a.type[0]==b.type[0]&&a.type[1]==b.type[1]&&
         a.model[0]==b.model[0]&&a.model[1]==b.model[1]&&
         a.instance[0]==b.instance[0]&&a.instance[1]==b.instance[1]&&
         a.max[0]==b.max[0]&&a.max[1]==b.max[1];
@@ -4767,6 +4773,7 @@ static SpecialAutoSession specialAuto;
 static bool specialIdentitySame(const ship::ReflectSnapshot &a,const ship::ReflectSnapshot &b){
     // Max HP changes are not evidence of a new battle.
     return a.root==b.root&&a.side[0]==b.side[0]&&a.side[1]==b.side[1]&&
+        a.type[0]==b.type[0]&&a.type[1]==b.type[1]&&
         a.model[0]==b.model[0]&&a.model[1]==b.model[1]&&
         a.instance[0]==b.instance[0]&&a.instance[1]==b.instance[1];
 }
@@ -4997,7 +5004,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,6,4,"Ship Stats JP - test (v0.6.4)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,6,5,"Ship Stats JP - test (v0.6.5)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
