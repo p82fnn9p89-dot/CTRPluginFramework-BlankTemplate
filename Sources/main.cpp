@@ -2231,6 +2231,15 @@ static bool reflectQueueRead(Memory &m,U queue,const ReflectSnapshot &s,U &pendi
 struct ReflectTrial {
     bool active=false,fault=false;
     U lastHits=0,next=12,remaining=0,wait=0,bursts=0,shots=0,lastEnemy=0,queue=0;
+    U pollDelay=0;
+    // Cumulative hit count permits a four-callback poll interval.
+    // Keep the eight-callback pulse wait in real callback units.
+    bool pollDue(){
+        if(!active)return false;
+        if(wait)--wait;
+        if(pollDelay){--pollDelay;return false;}
+        pollDelay=3;return true;
+    }
     ReflectSnapshot battle;
     void stop(bool bad=false){active=false;fault=bad;remaining=0;}
     bool start(Memory &m,U root,U q) {
@@ -2249,7 +2258,6 @@ struct ReflectTrial {
         lastHits=s.hits;lastEnemy=s.hp[1];
         if(!remaining&&lastHits>=next){remaining=5;next+=12;++bursts;wait=0;}
         if(!remaining)return false;
-        if(wait)--wait;
         return r==ReflectReady&&wait==0&&pending==0;
     }
     // The callback uses the native queue, not HP itself. Stage the rate while
@@ -4105,10 +4113,10 @@ void reflectReport(MenuEntry*) {
 void reflectRun(MenuEntry *e) {
     if(specialAutoEnabled&&!specialAutoDispatch){e->Disable();return;}
     if(!reflectTrial.active){e->Disable();return;}
-    if(engine.armed){reflectTrial.stop();e->Disable();return;}
-    if(Process::IsPaused())return;
+    if(engine.armed){reflectTrial.stop();if(!specialAutoDispatch)e->Disable();return;}
+    if(Process::IsPaused()||!reflectTrial.pollDue())return;
     U root=0,q=0;
-    if(!reflectRoots(root,q)){reflectTrial.stop();e->Disable();return;}
+    if(!reflectRoots(root,q)){reflectTrial.stop();if(!specialAutoDispatch)e->Disable();return;}
     if(reflectTrial.observe(memory,root,q)){
         // Use the existing frame-synchronized plugin callback, like the
         // original stats editor. Never call Pause from a frame callback.
@@ -4119,7 +4127,7 @@ void reflectRun(MenuEntry *e) {
             else reflectTrial.apply(memory,now,nq);
         }
     }
-    if(!reflectTrial.active)e->Disable();
+    if(!reflectTrial.active&&!specialAutoDispatch)e->Disable();
 }
 
 void specialAbilityExport(MenuEntry*) {
@@ -4637,7 +4645,7 @@ static U ammoVertical100=45; // user-confirmed near-original trajectory
 static MenuEntry *ammoBoostRunner=nullptr;
 static void ammoBoostStop(bool bad=false){
     ammoBoost.active=false;ammoBoost.fault=bad;
-    if(ammoBoostRunner)ammoBoostRunner->Disable();
+    if(ammoBoostRunner&&!specialAutoDispatch)ammoBoostRunner->Disable();
 }
 static bool ammoBoostGuard() {
     U v=0;
@@ -4821,29 +4829,28 @@ void specialAutoRun(MenuEntry *e){
     if(Process::IsPaused())return;
     if(engine.armed){specialAutoStop();return;}
     if(reflectTrial.fault||ammoBoost.fault){specialAutoStop(true);return;}
+    // Active battles: the ammo handler already validates the complete
+    // live pair, including zero HP. Do not duplicate its full snapshot
+    // in the supervisor. Retaliation has its own guarded, slower poll.
+    if(specialAuto.attached&&ammoBoost.active&&!specialAuto.seenEnd){
+        specialAutoDispatch=true;
+        ammoBoostRun(ammoBoostRunner);
+        if(ammoBoost.active&&!ammoBoost.fault&&reflectTrial.active)
+            reflectRun(reflectRunner);
+        specialAutoDispatch=false;
+        if(reflectTrial.fault||ammoBoost.fault){specialAutoStop(true);return;}
+        if(ammoBoost.active)return;
+        reflectTrial.stop();
+        // Inspect teardown/new identity immediately after a guard stop.
+    }
     U root=0,q=0,pending=0,rate=0;
     ship::ReflectSnapshot snap;
     const bool roots=reflectRoots(root,q);
     const auto ready=roots?ship::reflectRead(memory,root,snap):ship::ReflectInvalid;
     const bool valid=ready!=ship::ReflectInvalid&&ship::reflectQueueRead(memory,q,snap,pending,rate);
     if(!valid){
-        // v0.6.1: HP zero is not victory. Either side may have zero HP.
-        // Keep the existing ammo session only while the original live
-        // managers, queue and objects still match.
-        if(specialAuto.attached&&ammoBoost.active&&roots&&root==specialAuto.root&&q==specialAuto.q){
-            ship::ReflectSnapshot win;U wr=0,wq=0;
-            if(ammoTracePair(win,wr,wq,true)&&wr==root&&wq==q&&
-               ship::reflectSameBattle(ammoBoost.battle,win)&&
-               (win.hp[0]==0||win.hp[1]==0||
-                ship::eq(memory,ship::SHIP_PLAYER+0xC0,0)||ship::eq(memory,ship::SHIP_ENEMY+0xC0,0))){
-                reflectTrial.stop();
-                specialAutoDispatch=true;ammoBoostRun(ammoBoostRunner);specialAutoDispatch=false;
-                if(ammoBoost.fault)specialAutoStop(true);
-                return;
-            }
-        }
-        // Zero HP is NOT a battle boundary. Require teardown evidence or
-        // a new identity before re-arming, even if the addresses are reused.
+        // HP zero is not a battle boundary. Only teardown or changed
+        // managers are evidence for a new session.
         if(!ship::shipRuntimePresent(memory)||
            (specialAuto.attached&&roots&&(root!=specialAuto.root||q!=specialAuto.q)))
             specialAuto.seenEnd=true;
@@ -4853,18 +4860,6 @@ void specialAutoRun(MenuEntry *e){
     }
     const bool same=specialAuto.attached&&root==specialAuto.root&&q==specialAuto.q&&
         specialIdentitySame(specialAuto.last,snap);
-    if(ammoBoost.active&&same&&!specialAuto.seenEnd){
-        // Reuse the original verified routines, without enabling their entries.
-        specialAutoDispatch=true;
-        if(reflectTrial.active)reflectRun(reflectRunner);
-        if(!reflectTrial.fault)ammoBoostRun(ammoBoostRunner);
-        specialAutoDispatch=false;
-        if(reflectTrial.fault||ammoBoost.fault){specialAutoStop(true);return;}
-        // HP may have reached zero during this frame. The ammo handler
-        // checks identity independently; retaliation is stopped as needed.
-        if(!ammoBoost.active)reflectTrial.stop();
-        return;
-    }
     if(reflectTrial.active)reflectTrial.stop();
     if(ammoBoost.active)ammoBoostStop();
     // Never re-arm inside the same live battle after a guard stop.
@@ -5002,7 +4997,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,6,3,"Ship Stats JP - test (v0.6.3)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,6,4,"Ship Stats JP - test (v0.6.4)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
