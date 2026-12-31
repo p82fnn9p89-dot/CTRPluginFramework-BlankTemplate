@@ -4989,6 +4989,124 @@ void specialAutoRun(MenuEntry *e){
     if(ammoBoost.fault)specialAutoStop(true);
 }
 
+// v0.6.8: manually armed, one-shot native smoke experiment.
+// No enemy class substitution and no writes beyond the player object.
+// A temporary normal-update vtable entry invokes the existing game
+// function on the game update thread. Keep abilities OFF during this test.
+struct SmokeProbe {
+    bool patched=false, fault=false;
+    U root=0,q=0,manager=0,ticks=0;
+    volatile U state=0; // 1 armed, 2 running, 3 cleaned, 4 refused, 5 uncertain
+    U handle[2]={0,0xFFFFFFFF};
+    ship::ReflectSnapshot battle;
+};
+static SmokeProbe smoke;
+constexpr U SMOKE_SLOT=0x00419C30, SMOKE_ORIGINAL=0x00150838;
+static bool smokeLive(){
+    U root=0,q=0,manager=0,pending=0,rate=0;
+    ship::ReflectSnapshot now;
+    return reflectRoots(root,q)&&root==smoke.root&&q==smoke.q&&
+        reflectReadGlobal(0x004D5BAC,manager)&&manager==smoke.manager&&
+        ship::eq(memory,manager,0x00423634)&&
+        ship::reflectRead(memory,root,now,true)==ship::ReflectReady&&
+        ship::reflectSameBattle(smoke.battle,now)&&
+        ship::reflectQueueRead(memory,q,now,pending,rate);
+}
+static bool smokeHandleLive(){
+    U instance=0,serial=0;
+    return ship::reflectRam(smoke.handle[0],0x10)&&
+        memory.read(smoke.handle[0]+0xC,instance)&&
+        ship::reflectRam(instance,0x114C)&&
+        memory.read(instance+0x1148,serial)&&serial==smoke.handle[1];
+}
+static void smokeUpdate(void *self){
+    using Update=void(*)(void*);
+    reinterpret_cast<Update>(uintptr_t(SMOKE_ORIGINAL))(self);
+    if(uintptr_t(self)!=ship::SHIP_PLAYER)return;
+    if(smoke.state==1){
+        // Disarm before the native call so it cannot be repeated.
+        smoke.state=4;
+        if(!smokeLive())return;
+        using Create=void(*)(U*,void*,U,U,const void*);
+        smoke.handle[0]=0;smoke.handle[1]=0xFFFFFFFF;
+        reinterpret_cast<Create>(uintptr_t(0x002A4B24))(
+            smoke.handle,self,0x89,2,reinterpret_cast<const void*>(uintptr_t(0x003F9E18)));
+        smoke.ticks=0;
+        smoke.state=smokeHandleLive()?2:5;
+    }else if(smoke.state==2&&++smoke.ticks>=120){
+        smoke.state=5;
+        if(!smokeLive()||!smokeHandleLive())return;
+        using Release=void(*)(void*,U,U*);
+        reinterpret_cast<Release>(uintptr_t(0x002A4984))(self,2,smoke.handle);
+        smoke.state=3;
+    }
+}
+static U smokeCallback(){return U(uintptr_t(&smokeUpdate));}
+static bool smokeRestore(){
+    if(!smoke.patched)return true;
+    U current=0;
+    if(!reflectReadGlobal(SMOKE_SLOT,current)){smoke.fault=true;return false;}
+    if(current==SMOKE_ORIGINAL){smoke.patched=false;return true;}
+    if(current!=smokeCallback()||!Process::Patch(SMOKE_SLOT,SMOKE_ORIGINAL)||
+       !reflectReadGlobal(SMOKE_SLOT,current)||current!=SMOKE_ORIGINAL){
+        smoke.fault=true;return false;
+    }
+    smoke.patched=false;return true;
+}
+static bool smokeCodeGuard(){
+    const U checks[][2]={
+        {SMOKE_SLOT,SMOKE_ORIGINAL},{SMOKE_ORIGINAL,0xE92D4010},
+        {0x002A4B24,0xE92D40F0},{0x002A4B28,0xE24DD00C},
+        {0x002A4B58,0xEB000037},{0x002A4B88,0x00000000},
+        {0x002A4984,0xE92D4070},{0x002A4988,0xE1A03001},
+        {0x003F9E18,0x5F666645},{0x003F9E1C,0x31305053},
+        {0x0018B978,0xE3A02089},{0x0018B98C,0xEB046464}
+    };
+    for(const auto &p:checks){U v=0;if(!ship::nativeWord(codeMemory,p[0],v)||v!=p[1])return false;}
+    return true;
+}
+void smokeStart(MenuEntry*){
+    if(smoke.patched||smoke.fault){MessageBox("先に白煙の終了操作を行ってください。異常時は再起動。")();return;}
+    if(specialAutoEnabled||specialAutoFault||ammoBoost.active||reflectTrial.active||ammoTrace.active||
+       !nameDiagnosticReady(false)){MessageBox("能力自動・個別能力・記録をすべてOFFにしてください。")();return;}
+    if(!smokeCodeGuard()||!specialCodeGuard()){
+        MessageBox("演出の確認済み命令と不一致。変更なし。")();return;
+    }
+    if(!MessageBox("実験：味方船に白煙を1回だけ表示し、約120更新後に解除を試します。\nゲームの内部処理を使用するため停止・クラッシュの可能性があります。\nセーブせず、通常の敵との戦闘で試しますか？",DialogType::DialogYesNo)())return;
+    U root=0,q=0,manager=0,pending=0,rate=0;
+    ship::ReflectSnapshot s;
+    if(!nameDiagnosticReady(false)||!smokeCodeGuard()||!reflectRoots(root,q)||
+       ship::reflectRead(memory,root,s)!=ship::ReflectReady||
+       s.type[1]!=ship::SHIP_NORMAL_TABLE||
+       !ship::reflectQueueRead(memory,q,s,pending,rate)||
+       !reflectReadGlobal(0x004D5BAC,manager)||!ship::reflectRam(manager,0x40)||
+       !ship::eq(memory,manager,0x00423634)){
+        MessageBox("敵専用船を味方にした通常戦闘中に実行。変更なし。")();return;
+    }
+    smoke.root=root;smoke.q=q;smoke.manager=manager;smoke.battle=s;smoke.ticks=0;
+    smoke.state=1;smoke.patched=true;
+    U current=0;
+    if(!Process::Patch(SMOKE_SLOT,smokeCallback())||
+       !reflectReadGlobal(SMOKE_SLOT,current)||current!=smokeCallback()){
+        smoke.state=4;smokeRestore();smoke.fault=true;
+        MessageBox("試験の準備に失敗。セーブせず再起動してください。")();return;
+    }
+    MessageBox("白煙：試験待ち。\nメニューを閉じ、攻撃せず10秒程度待ってから状態確認・終了を開いてください。")();
+}
+void smokeReport(MenuEntry*){
+    U n=smoke.state;
+    if(n==2&&smokeLive()){MessageBox("白煙の解除待ち。メニューを閉じて数秒待ってください。")();return;}
+    if(n==2){smoke.state=5;n=5;}
+    if(n==1)smoke.state=4;
+    bool restored=smokeRestore();
+    std::string msg="白煙の状態："+std::to_string(n)+
+        "\n生成参照："+hex8(smoke.handle[0])+
+        "\n識別子："+hex8(smoke.handle[1])+
+        "\n試験終了："+(restored?std::string("復元済み"):std::string("復元失敗"));
+    msg+="\n3=生成・解除呼出済み / 4=未実行 / 5=確認不可\nセーブせずゲームを再起動してください。";
+    MessageBox box(msg);box();
+}
+
 static std::string hex16(uint16_t v) {
     char buf[8]; std::snprintf(buf,sizeof(buf),"%04X",unsigned(v)); return std::string(buf);
 }
@@ -5103,7 +5221,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,6,7,"Ship Stats JP - test (v0.6.7)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,6,8,"Ship Stats JP - test (v0.6.8)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -5133,6 +5251,8 @@ int main(void) {
     *shipDiag += new MenuEntry("戦闘状態のスナップショット（読取のみ）",nullptr,specialStateExport);
     *shipDiag += new MenuEntry("反撃演出：状態をTXT保存（読取のみ）",nullptr,specialEffectExport);
     *shipDiag += new MenuEntry("反撃演出：味方の演出環境を確認（読取のみ）",nullptr,specialEffectProbe);
+    *shipDiag += new MenuEntry("白煙：1回だけ試す（実験）",nullptr,smokeStart);
+    *shipDiag += new MenuEntry("白煙：状態確認・終了",nullptr,smokeReport);
     *shipDiag += new MenuEntry("自動装填：弾の状態をTXT保存（読取のみ）",nullptr,ammoSnapshot);
     *shipDiag += new MenuEntry("弾の軌道：記録開始（読取のみ）",nullptr,ammoTraceStart);
     *shipDiag += new MenuEntry("弾の軌道：記録を終了・TXT保存",nullptr,ammoTraceSave);
@@ -5218,6 +5338,7 @@ int main(void) {
     runner=new MenuEntry("自動処理（操作不要）",run);
     *m += runner;
     m->Run();
+    if(smoke.patched){smoke.state=4;smokeRestore();}
     engine.arm(false);
     specialAutoStop();
     reflectTrial.stop();
