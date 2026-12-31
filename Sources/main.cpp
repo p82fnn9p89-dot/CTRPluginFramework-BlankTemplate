@@ -4288,6 +4288,70 @@ void specialEffectExport(MenuEntry*) {
     MessageBox("TXT保存成功\n"+filename+"\n読み取りのみ")();
 }
 
+void specialEffectProbe(MenuEntry*) {
+    if(!nameDiagnosticReady(false)||!specialCodeGuard()||!specialBattlePair()||
+       !ship::eq(memory,ship::SHIP_PLAYER,ship::SHIP_NORMAL_TABLE)||
+       !ship::eq(memory,ship::SHIP_PARTS,ship::SPECIAL_PARTS)){
+        MessageBox("敵専用船を味方として使用している船バトル中に実行してください。")();return;
+    }
+    std::string path,filename;
+    for(unsigned i=0;i<100;++i){
+        char n[40];std::snprintf(n,sizeof(n),"ship_effect_probe_%02u.txt",i);
+        filename=n;path="/luma/plugins/000400000005C300/"+filename;
+        int e=File::Exists(path);if(e==0)break;
+        if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}
+        path.clear();
+    }
+    if(path.empty()){MessageBox("出力先が満杯です。")();return;}
+    unsigned unread=0;
+    std::string out="Slime MoriMori 3 JP v0.6.7 - effect resource and model probe, read only\nBATTLE_PAIR_OK=1\n";
+    specialGlobals(out,unread,true);
+    specialRamWindow(out,ship::SHIP_PLAYER,0xFC,unread);
+    U enemyClass=0;
+    memory.read(ship::SHIP_ENEMY,enemyClass);
+    specialRamWindow(out,ship::SHIP_ENEMY,enemyClass==ship::SHIP_SPECIAL_TABLE?0x128:0xFC,unread);
+    // Only specific effect-manager globals and existing model references.
+    // No scanning, calls to native game functions, or RAM writes.
+    std::vector<U> seen;
+    auto window=[&](U p,U size){
+        if(!ship::reflectRam(p,size)||std::find(seen.begin(),seen.end(),p)!=seen.end())return;
+        seen.push_back(p);specialRamWindow(out,p,size,unread);
+    };
+    for(U address:{0x004D5BACu,0x004D5BA8u,0x004D5C10u,0x004D5C20u}){
+        U p=0;if(!specialGlobalWord(address,p))continue;
+        out+="EFFECT_GLOBAL="+hex8(address)+" -> "+hex8(p)+"\n";
+        window(p,0x80);
+        // Follow only a bounded prefix of potential pointers.
+        if(!ship::reflectRam(p,0x40))continue;
+        for(U offset=0;offset<0x40;offset+=4){
+            U child=0;if(memory.read(p+offset,child)&&child!=p&&ship::reflectRam(child,0x40)){
+                out+="EFFECT_CHILD="+hex8(p+offset)+" -> "+hex8(child)+"\n";
+                window(child,0x40);
+            }
+        }
+    }
+    for(U base:{ship::SHIP_PLAYER,ship::SHIP_ENEMY}){
+        U p=0;
+        for(U off:{4u,8u,0x0Cu,0x10u,0x14u,0x18u,0x1Cu,0x20u,0x24u,0x44u,0x54u}){
+            if(!memory.read(base+off,p)||!ship::reflectRam(p,0x60))continue;
+            out+="MODEL_REF="+hex8(base+off)+" -> "+hex8(p)+"\n";
+            window(p,0x60);
+        }
+    }
+    for(unsigned side=0;side<2;++side){
+        const U base=side?ship::SHIP_ENEMY:ship::SHIP_PLAYER;
+        U hp=0,hits=0,parts=0;
+        bool ok=memory.read(base+0xC0,hp)&&memory.read(base+0xE0,hits);
+        out+="SIDE="+std::to_string(side)+" READ_OK="+std::to_string(ok)+
+             " HP="+std::to_string(hp)+" E0="+std::to_string(hits)+"\n";
+        if(side==0&&memory.read(ship::SHIP_PARTS,parts))
+            out+="PLAYER_PARTS="+hex8(parts)+"\n";
+    }
+    out+="UNREAD_WORDS="+std::to_string(unread)+"\n";
+    if(!tableSave(path,out)){MessageBox("TXT保存失敗。")();return;}
+    MessageBox("TXT保存成功\n"+filename+"\n読み取りのみ")();
+}
+
 // v0.4.8: read-only ammunition investigation. Compare two paused snapshots
 // in the same battle, before and after manually loading one cannon.
 // Bounded, permission-checked roots and references, no writes to game memory.
@@ -5039,7 +5103,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,6,6,"Ship Stats JP - test (v0.6.6)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,6,7,"Ship Stats JP - test (v0.6.7)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -5068,6 +5132,7 @@ int main(void) {
     *shipDiag += new MenuEntry("自動装填・反撃の参照検索・修正版（読取のみ）",nullptr,specialAbilityExport);
     *shipDiag += new MenuEntry("戦闘状態のスナップショット（読取のみ）",nullptr,specialStateExport);
     *shipDiag += new MenuEntry("反撃演出：状態をTXT保存（読取のみ）",nullptr,specialEffectExport);
+    *shipDiag += new MenuEntry("反撃演出：味方の演出環境を確認（読取のみ）",nullptr,specialEffectProbe);
     *shipDiag += new MenuEntry("自動装填：弾の状態をTXT保存（読取のみ）",nullptr,ammoSnapshot);
     *shipDiag += new MenuEntry("弾の軌道：記録開始（読取のみ）",nullptr,ammoTraceStart);
     *shipDiag += new MenuEntry("弾の軌道：記録を終了・TXT保存",nullptr,ammoTraceSave);
