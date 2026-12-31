@@ -5212,6 +5212,73 @@ void smokeReport(MenuEntry*){
     MessageBox box(msg);box();
 }
 
+// v0.7.2: inspect the two destinations of the native stage-colour
+// helper without calling it. It writes a shared 16-word colour block;
+// its final dispatch must be understood before enabling it on the player.
+static void stageColourExport(MenuEntry*){
+    if(!nameDiagnosticReady(false)||!specialCodeGuard()||!specialBattlePair()||
+       smoke.patched||smoke.fault||
+       !ship::eq(memory,ship::SHIP_PLAYER,ship::SHIP_NORMAL_TABLE)||
+       !ship::eq(memory,ship::SHIP_PARTS,ship::SPECIAL_PARTS)){
+        MessageBox("敵専用船を味方にした通常戦闘中に実行してください。演出試験は終了しておいてください。")();return;
+    }
+    const U check[][2]={
+        {0x0027D964,0xE92D4070},{0x0027D988,0xEB010779},
+        {0x0027DA08,0xEAFB849C},{0x0027DA0C,0x004C0728},
+        {0x0027DA10,0x004E18FC}
+    };
+    for(const auto &c:check){
+        U v=0;if(!ship::nativeWord(codeMemory,c[0],v)||v!=c[1]){
+            MessageBox("色処理の確認済み命令と不一致。診断中止。")();return;
+        }
+    }
+    std::string path,filename;
+    for(unsigned i=0;i<100;++i){
+        char n[40];std::snprintf(n,sizeof(n),"ship_colour_%02u.txt",i);
+        filename=n;path="/luma/plugins/000400000005C300/"+filename;
+        int e=File::Exists(path);if(e==0)break;
+        if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}
+        path.clear();
+    }
+    if(path.empty()){MessageBox("出力先が満杯です。")();return;}
+    unsigned unread=0;
+    std::string out="Slime MoriMori 3 JP v0.7.2 - stage colour diagnostic, read only\nGUARDS_OK=1\n";
+    // Known direct targets plus their bounded local surroundings.
+    specialCodeWindow(out,0x0027D964,0xCC,unread);
+    specialCodeWindow(out,0x0015EC40,0x300,unread);
+    specialCodeWindow(out,0x002BF740,0x140,unread);
+    // Collect only direct branch candidates inside the two function prefixes.
+    std::vector<U> targets;
+    for(U start:{0x0015EC80u,0x002BF774u}){
+        for(U a=start;a<start+0x100;a+=4){
+            U w=0;if(!ship::nativeWord(codeMemory,a,w))continue;
+            if((w>>28)==15||(w&0x0E000000)!=0x0A000000)continue;
+            int64_t d=w&0xFFFFFF;if(d&0x800000)d-=0x1000000;
+            d=int64_t(a)+8+d*4;
+            if(d<0x00100000||d>0x003F6F80||targets.size()>=24)continue;
+            U t=U(d);
+            if(std::find(targets.begin(),targets.end(),t)!=targets.end())continue;
+            targets.push_back(t);
+            out+="BRANCH "+hex8(a)+" -> "+hex8(t)+"\n";
+            specialCodeWindow(out,t,0x80,unread);
+        }
+    }
+    // Fixed static blocks are read via mapping permissions, not written.
+    for(U start:{0x004C0728u,0x004E18FCu}){
+        U size=start==0x004C0728?4:0x40;
+        out+="\nSTATIC BASE="+hex8(start)+"\n";
+        for(U a=start;a<start+size;a+=4){
+            U v=0;bool ok=reflectReadGlobal(a,v);if(!ok)++unread;
+            out+=hex8(a)+": "+(ok?hex8(v):std::string("????????"))+"\n";
+        }
+    }
+    specialRamWindow(out,ship::SHIP_PLAYER,0xFC,unread);
+    specialRamWindow(out,ship::SHIP_ENEMY,0xFC,unread);
+    out+="UNREAD_WORDS="+std::to_string(unread)+"\n";
+    if(!tableSave(path,out)){MessageBox("TXT保存失敗。")();return;}
+    MessageBox("TXT保存成功\n"+filename+"\n読み取りのみ")();
+}
+
 static std::string hex16(uint16_t v) {
     char buf[8]; std::snprintf(buf,sizeof(buf),"%04X",unsigned(v)); return std::string(buf);
 }
@@ -5326,7 +5393,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,7,1,"Ship Stats JP - test (v0.7.1)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,7,2,"Ship Stats JP - test (v0.7.2)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -5358,6 +5425,7 @@ int main(void) {
     *shipDiag += new MenuEntry("反撃演出：味方の演出環境を確認（読取のみ）",nullptr,specialEffectProbe);
     *shipDiag += new MenuEntry("煙・怒り3段階：試す（実験）",nullptr,smokeStart);
     *shipDiag += new MenuEntry("煙・怒り3段階：状態確認・終了",nullptr,smokeReport);
+    *shipDiag += new MenuEntry("反撃演出：船体の色処理をTXT保存（読取のみ）",nullptr,stageColourExport);
     *shipDiag += new MenuEntry("自動装填：弾の状態をTXT保存（読取のみ）",nullptr,ammoSnapshot);
     *shipDiag += new MenuEntry("弾の軌道：記録開始（読取のみ）",nullptr,ammoTraceStart);
     *shipDiag += new MenuEntry("弾の軌道：記録を終了・TXT保存",nullptr,ammoTraceSave);
