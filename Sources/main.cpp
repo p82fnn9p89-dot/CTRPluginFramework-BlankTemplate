@@ -5445,6 +5445,91 @@ static void stageColourExport(MenuEntry*){
     MessageBox("TXT保存成功\n"+filename+"\n読み取りのみ")();
 }
 
+// v0.7.5: bounded, read-only diagnostic for the native counter's
+// view-control dispatch. Its target/gate must be identified first.
+static void counterViewExport(MenuEntry*){
+    if(!nameDiagnosticReady(false)||!specialCodeGuard()||!specialBattlePair()||
+       smoke.patched||smoke.fault||
+       !ship::eq(memory,ship::SHIP_PLAYER,ship::SHIP_NORMAL_TABLE)||
+       !ship::eq(memory,ship::SHIP_PARTS,ship::SPECIAL_PARTS)){
+        MessageBox("敵専用船を味方にした通常戦闘中に実行してください。演出試験は終了しておいてください。")();return;
+    }
+    const U checks[][2]={
+        {0x0018B500,0xE590002C},{0x0018B504,0xE590703C},
+        {0x0018B920,0x004D5BFC},{0x0018BAA8,0xEB0441C5},
+        {0x0029C1C4,0xE92D0030},{0x0029C1E8,0xEAFCC7A0},
+        {0x001CE070,0xE5801010},{0x001CE078,0xE5C02014}
+    };
+    for(const auto &c:checks){
+        U v=0;if(!ship::nativeWord(codeMemory,c[0],v)||v!=c[1]){
+            MessageBox("視点関連の確認済み命令と不一致。診断中止。")();return;
+        }
+    }
+    std::string path,filename;
+    for(unsigned i=0;i<100;++i){
+        char n[40];std::snprintf(n,sizeof(n),"ship_view_%02u.txt",i);
+        filename=n;path="/luma/plugins/000400000005C300/"+filename;
+        int e=File::Exists(path);if(e==0)break;
+        if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}
+        path.clear();
+    }
+    if(path.empty()){MessageBox("出力先が満杯です。")();return;}
+    unsigned unread=0;
+    std::string out="Slime MoriMori 3 JP v0.7.5 - counter view diagnostic, read only\nGUARDS_OK=1\n";
+    U root=0,scene=0,view=0,target=0,gate=0;
+    bool chain=reflectReadGlobal(0x004D5BFC,root)&&root&&smokeRead(root+0x2C,scene)&&scene&&
+               smokeRead(scene+0x3C,view)&&view&&smokeRead(view+4,gate)&&
+               smokeRead(view+0x10,target)&&target;
+    out+="ROOT="+hex8(root)+" SCENE="+hex8(scene)+" VIEW="+hex8(view)+
+        " GATE="+hex8(gate)+" TARGET="+hex8(target)+" CHAIN_OK="+std::to_string(chain)+"\n";
+    std::vector<U> seen,vtables;
+    auto dump=[&](U p,U size){
+        U first=0;
+        if(!p||!smokeRead(p,first)||std::find(seen.begin(),seen.end(),p)!=seen.end())return;
+        seen.push_back(p);
+        out+="\nRAM BASE="+hex8(p)+" SIZE="+hex8(size)+"\n";
+        for(U off=0;off<size;off+=4){
+            U v=0;bool ok=smokeRead(p+off,v);if(!ok)++unread;
+            if((off%16)==0)out+=hex8(p+off)+":";
+            out+=" "+(ok?hex8(v):std::string("????????"));
+            if(off%16==12||off+4==size)out+="\n";
+        }
+        if(first>=0x00410000&&first<0x004B7300&&!(first&3)&&
+           std::find(vtables.begin(),vtables.end(),first)==vtables.end())vtables.push_back(first);
+    };
+    dump(root,0xC4);dump(scene,0x50);dump(view,0x100);dump(target,0x80);
+    // Only a handful of direct references from the actual view wrapper.
+    for(U off:{0u,4u,8u,0xCu,0x14u,0x18u,0x1Cu,0x20u}){
+        U p=0;if(view&&smokeRead(view+off,p))dump(p,0x60);
+    }
+    // Other two native counter dispatch owners (effect/sound candidates).
+    for(U a:{0x004D5BE8u,0x004D5C20u,0x004D5C10u}){
+        U p=0;if(reflectReadGlobal(a,p)){
+            out+="GLOBAL "+hex8(a)+" -> "+hex8(p)+"\n";dump(p,0x80);
+        }
+    }
+    std::vector<U> methods;
+    for(U v:vtables){
+        specialCodeWindow(out,v,0x50,unread);
+        for(U off=0;off<0x50;off+=4){
+            U p=0;
+            if(!ship::nativeWord(codeMemory,v+off,p)||p<0x00100000||p>0x003F6F00||
+                (p&3)||methods.size()>=48||
+                std::find(methods.begin(),methods.end(),p)!=methods.end())continue;
+            methods.push_back(p);out+="METHOD "+hex8(v+off)+" -> "+hex8(p)+"\n";
+            specialCodeWindow(out,p,0x100,unread);
+        }
+    }
+    // Capture the wrapper and the adjacent update/reset code.
+    specialCodeWindow(out,0x0029C000,0x280,unread);
+    specialCodeWindow(out,0x001CE000,0x180,unread);
+    specialRamWindow(out,ship::SHIP_PLAYER,0xFC,unread);
+    specialRamWindow(out,ship::SHIP_ENEMY,0xFC,unread);
+    out+="UNREAD_WORDS="+std::to_string(unread)+"\n";
+    if(!tableSave(path,out)){MessageBox("TXT保存失敗。")();return;}
+    MessageBox("TXT保存成功\n"+filename+"\n読み取りのみ")();
+}
+
 static std::string hex16(uint16_t v) {
     char buf[8]; std::snprintf(buf,sizeof(buf),"%04X",unsigned(v)); return std::string(buf);
 }
@@ -5559,7 +5644,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,7,4,"Ship Stats JP - test (v0.7.4)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,7,5,"Ship Stats JP - test (v0.7.5)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -5594,6 +5679,7 @@ int main(void) {
     *shipDiag += new MenuEntry("反撃演出：煙・怒り・色の連動（実験）",nullptr,combinedStart);
     *shipDiag += new MenuEntry("演出試験：状態確認・終了",nullptr,smokeReport);
     *shipDiag += new MenuEntry("反撃演出：船体の色処理をTXT保存（読取のみ）",nullptr,stageColourExport);
+    *shipDiag += new MenuEntry("反撃演出：視点の参照をTXT保存（読取のみ）",nullptr,counterViewExport);
     *shipDiag += new MenuEntry("自動装填：弾の状態をTXT保存（読取のみ）",nullptr,ammoSnapshot);
     *shipDiag += new MenuEntry("弾の軌道：記録開始（読取のみ）",nullptr,ammoTraceStart);
     *shipDiag += new MenuEntry("弾の軌道：記録を終了・TXT保存",nullptr,ammoTraceSave);
