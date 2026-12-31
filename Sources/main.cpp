@@ -4997,6 +4997,8 @@ struct SmokeProbe {
     bool patched=false, fault=false;
     bool colourOnly=false,combined=false,colourActive=false,viewOnly=false,motionOnly=false;
     U motionCalls=0,motionBefore=0,motionAfter=0,motionFinal=0;
+    bool nativeLock=false,lockOwned=false;
+    U lockBefore=0xFFFFFFFF,lockDuring=0xFFFFFFFF,lockFinal=0xFFFFFFFF;
     U viewScene=0,viewObject=0,viewOwner=0,viewTarget=0,viewCalls=0,viewTimer=0,viewEndTimer=0;
     U viewCheck=0;
     U eruption=0;
@@ -5266,10 +5268,87 @@ static void motionUpdate(void *self){
         if(smoke.motionFinal==0)smoke.state=3;
     }
 }
+// v0.8.0: original special ship sets the shared motion inhibit byte
+// after selecting motion 9. The trace showed it returns to zero on exit.
+// Only the ordinary player's common byte E4 is temporarily changed.
+// Never call the enemy cleanup routine (it accesses +120).
+static bool motionLockRead(U &v){
+    U word=0;
+    if(!smokeRead(ship::SHIP_PLAYER+0xE4,word))return false;
+    v=word&0xFF;return true;
+}
+static bool motionLockWrite(U expected,U value){
+    U v=0;
+    return smokeLive()&&colourWritable(ship::SHIP_PLAYER+0xE4,1)&&
+        motionLockRead(v)&&v==expected&&
+        Process::Write8(ship::SHIP_PLAYER+0xE4,uint8_t(value))&&
+        motionLockRead(v)&&v==value;
+}
+static void lockedMotionEnd(void *self,bool success){
+    smoke.state=5;
+    if(!smokeLive())return;
+    U state=0,mode=0,hp=0;
+    if(!motionLockRead(state))return;
+    // Do not overwrite any value other than our own recorded 1.
+    if(smoke.lockOwned&&state==1){
+        if(!motionLockWrite(1,0))return;
+        smoke.lockOwned=false;
+    }else if(state==0)smoke.lockOwned=false;
+    else return;
+    if(!motionLockRead(smoke.lockFinal)||smoke.lockFinal!=0||
+       !smokeRead(ship::SHIP_PLAYER+0x3C,mode)||
+       !smokeRead(ship::SHIP_PLAYER+0xC0,hp))return;
+    mode&=0xFF;
+    if(mode==9&&hp&&colourModelRefs(false)){
+        using Motion=void(*)(void*,U,U);
+        reinterpret_cast<Motion>(uintptr_t(0x0027D894))(self,0,0);
+        ++smoke.motionCalls;
+    }
+    if(!smokeRead(ship::SHIP_PLAYER+0x3C,mode))return;
+    smoke.motionFinal=mode&0xFF;
+    if(success&&smoke.motionFinal==0&&smoke.lockFinal==0)smoke.state=3;
+}
+static void lockedMotionUpdate(void *self){
+    if(smoke.state==1){
+        smoke.state=4;
+        U before=0;
+        if(!motionReady(before)||before!=0||!motionLockRead(smoke.lockBefore)||
+           smoke.lockBefore!=0||!colourWritable(ship::SHIP_PLAYER+0xE4,1))return;
+        smoke.motionBefore=before;
+        smoke.state=5;
+        using Motion=void(*)(void*,U,U);
+        reinterpret_cast<Motion>(uintptr_t(0x0027D894))(self,9,0);
+        ++smoke.motionCalls;
+        U v=0;if(!smokeRead(ship::SHIP_PLAYER+0x3C,v))return;
+        smoke.motionAfter=v&0xFF;
+        if(smoke.motionAfter!=9){lockedMotionEnd(self,false);return;}
+        // Mark possible ownership before write; failed verification is
+        // handled conservatively by the same-battle cleanup path.
+        smoke.lockOwned=true;
+        if(!motionLockWrite(0,1)||!motionLockRead(smoke.lockDuring)){
+            lockedMotionEnd(self,false);return;
+        }
+        smoke.ticks=0;smoke.state=2;
+    }else if(smoke.state==2){
+        ++smoke.ticks;
+        // Only poll every 12 updates. Do not add a continuous RAM scan.
+        if(smoke.ticks<249&&smoke.ticks%12)return;
+        if(!smokeLive()){smoke.state=5;return;}
+        U mode=0,hp=0,flag=0;
+        if(!smokeRead(ship::SHIP_PLAYER+0x3C,mode)||
+           !smokeRead(ship::SHIP_PLAYER+0xC0,hp)||!motionLockRead(flag)){
+            lockedMotionEnd(self,false);return;
+        }
+        if(!hp||(mode&0xFF)!=9||flag!=1){lockedMotionEnd(self,false);return;}
+        if(smoke.ticks>=249)lockedMotionEnd(self,true);
+    }
+}
+
 static void smokeUpdate(void *self){
     using Update=void(*)(void*);
     reinterpret_cast<Update>(uintptr_t(SMOKE_ORIGINAL))(self);
     if(uintptr_t(self)!=ship::SHIP_PLAYER)return;
+    if(smoke.nativeLock){lockedMotionUpdate(self);return;}
     if(smoke.motionOnly){motionUpdate(self);return;}
     if(smoke.viewOnly){viewUpdate();return;}
     if(smoke.colourOnly){colourUpdate(self);return;}
@@ -5395,7 +5474,7 @@ static bool colourCodeGuard(){
     }
     return true;
 }
-static void smokeBegin(bool colour,bool combined=false,bool view=false,bool motion=false){
+static void smokeBegin(bool colour,bool combined=false,bool view=false,bool motion=false,bool nativeLock=false){
     if(smoke.patched||smoke.fault){MessageBox("先に演出の終了操作を行ってください。異常時は再起動。")();return;}
     if(specialAutoEnabled||specialAutoFault||ammoBoost.active||reflectTrial.active||ammoTrace.active||
        !nameDiagnosticReady(false)){MessageBox("能力自動・個別能力・記録をすべてOFFにしてください。")();return;}
@@ -5440,7 +5519,20 @@ static void smokeBegin(bool colour,bool combined=false,bool view=false,bool moti
             }
         }
     }
-    std::string prompt=motion?
+    if(nativeLock){
+        const U checks[][2]={
+            {0x0018B5CC,0xE5C4A0E4},{0x0027D930,0xE5C450E4},
+            {0x00150894,0xE5D020E4},{0x0014FEE4,0xE5D030E4},
+            {0x0027D898,0x15D030E4}
+        };
+        for(const auto &c:checks){
+            U v=0;if(!ship::nativeWord(codeMemory,c[0],v)||v!=c[1]){
+                MessageBox("共通動作フラグの命令不一致。変更なし。")();return;
+            }
+        }
+    }
+    std::string prompt=nativeLock?
+        "実験：反撃動作9＋本来の動作制御フラグを一時使用します。下画面の揺れ・色・煙・ダメージは追加しません。":motion?
         "実験：船の反撃動作9を1回試して通常動作0に戻します。煙・色・ダメージ・下画面の揺れなし。":view?
         "実験：視点効果の候補を1回だけ短時間呼び出します。煙・色・ダメージなし。":combined?
         "実験：白煙→黒煙→橙色の煙・怒りマーク・船体赤色化を連動し、反撃時の煙を1回だけ試して解除します。反撃ダメージ・カメラなし。":colour?
@@ -5460,6 +5552,14 @@ static void smokeBegin(bool colour,bool combined=false,bool view=false,bool moti
     }
     smoke.colourOnly=colour;smoke.combined=combined;smoke.colourActive=false;smoke.viewOnly=view;smoke.motionOnly=motion;
     smoke.motionCalls=smoke.motionBefore=smoke.motionAfter=smoke.motionFinal=0;
+    smoke.nativeLock=nativeLock;smoke.lockOwned=false;
+    smoke.lockBefore=smoke.lockDuring=smoke.lockFinal=0xFFFFFFFF;
+    if(nativeLock){
+        U flag=0;
+        if(!motionLockRead(flag)||flag!=0||!colourWritable(ship::SHIP_PLAYER+0xE4,1)){
+            MessageBox("共通動作フラグが待機状態ではありません。変更なし。")();return;
+        }
+    }
     smoke.viewCalls=smoke.viewTimer=smoke.viewEndTimer=smoke.viewCheck=0;
     if(view&&!viewRefs(true)){
         MessageBox("視点試験：参照・待機状態を確認できません。変更なし。\n確認段階："+std::to_string(smoke.viewCheck))();return;
@@ -5490,13 +5590,14 @@ static void smokeBegin(bool colour,bool combined=false,bool view=false,bool moti
         MessageBox("試験の準備に失敗。セーブせず再起動してください。")();return;
     }
     MessageBox(std::string(motion?"船の動作：試験待ち。":view?"視点：試験待ち。":combined?"反撃演出連動：試験待ち。":colour?"船体の色：試験待ち。":"煙・怒り3段階：試験待ち。")+
-        ((view||motion)?"\nメニューを閉じ、攻撃せず10秒程度待ってから状態確認・終了を開いてください。":"\nメニューを閉じ、攻撃せず40秒程度待ってから状態確認・終了を開いてください。"))();
+        (nativeLock?"\nメニューを閉じ、攻撃せず15秒程度待ってから状態確認・終了を開いてください。":(view||motion)?"\nメニューを閉じ、攻撃せず10秒程度待ってから状態確認・終了を開いてください。":"\nメニューを閉じ、攻撃せず40秒程度待ってから状態確認・終了を開いてください。"))();
 }
 void smokeStart(MenuEntry*){smokeBegin(false);}
 void colourStart(MenuEntry*){smokeBegin(true);}
 void combinedStart(MenuEntry*){smokeBegin(false,true);}
 void viewStart(MenuEntry*){smokeBegin(false,false,true);}
 void motionStart(MenuEntry*){smokeBegin(false,false,false,true);}
+void lockedMotionStart(MenuEntry*){smokeBegin(false,false,false,true,true);}
 void smokeReport(MenuEntry*){
     U n=smoke.state;
     bool running=n==2||n==6||n==7||n==8||n==9||n==10;
@@ -5507,6 +5608,16 @@ void smokeReport(MenuEntry*){
     if(n==1){smoke.state=4;n=4;}
     bool restored=smokeRestore();
     if(n==5||!restored)smoke.fault=true;
+    if(smoke.nativeLock){
+        std::string msg="反撃動作フラグ試験：状態 "+std::to_string(n)+
+            "\n動作番号："+std::to_string(smoke.motionBefore)+" → "+std::to_string(smoke.motionAfter)+" → "+std::to_string(smoke.motionFinal)+
+            "\n制御フラグ："+std::to_string(int32_t(smoke.lockBefore))+" → "+std::to_string(int32_t(smoke.lockDuring))+" → "+std::to_string(int32_t(smoke.lockFinal))+
+            "\n経過更新："+std::to_string(smoke.ticks)+
+            "\n処理呼出："+std::to_string(smoke.motionCalls)+
+            "\n試験終了："+((restored&&!smoke.lockOwned)?std::string("復元済み"):std::string("要確認"))+
+            "\n状態3=正常復元（上画面は目視）\nセーブせず再起動してください。";
+        MessageBox box(msg);box();return;
+    }
     if(smoke.motionOnly){
         std::string msg="船の動作試験：状態 "+std::to_string(n)+
             "\n動作番号："+std::to_string(smoke.motionBefore)+" → "+std::to_string(smoke.motionAfter)+" → "+std::to_string(smoke.motionFinal)+
@@ -6095,7 +6206,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,7,9,"Ship Stats JP - test (v0.7.9)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,8,0,"Ship Stats JP - test (v0.8.0)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -6133,6 +6244,7 @@ int main(void) {
     *shipDiag += new MenuEntry("反撃演出：視点の参照をTXT保存（読取のみ）",nullptr,counterViewExport);
     *shipDiag += new MenuEntry("反撃演出：下画面の揺れを1回試す（実験）",nullptr,viewStart);
     *shipDiag += new MenuEntry("反撃演出：船の特殊動作を1回試す（実験）",nullptr,motionStart);
+    *shipDiag += new MenuEntry("反撃演出：動作制御フラグ試験（実験）",nullptr,lockedMotionStart);
     *shipDiag += new MenuEntry("反撃演出：上画面の参照をTXT保存（読取のみ）",nullptr,upperCameraExport);
     *shipDiag += new MenuEntry("敵側の反撃：カメラ記録開始（読取のみ）",nullptr,cameraTraceStart);
     *shipDiag += new MenuEntry("敵側の反撃：記録終了・TXT保存",nullptr,cameraTraceSave);
