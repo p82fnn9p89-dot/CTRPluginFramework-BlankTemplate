@@ -4995,7 +4995,8 @@ void specialAutoRun(MenuEntry *e){
 // function on the game update thread. Keep abilities OFF during this test.
 struct SmokeProbe {
     bool patched=false, fault=false;
-    bool colourOnly=false,combined=false,colourActive=false,viewOnly=false;
+    bool colourOnly=false,combined=false,colourActive=false,viewOnly=false,motionOnly=false;
+    U motionCalls=0,motionBefore=0,motionAfter=0,motionFinal=0;
     U viewScene=0,viewObject=0,viewOwner=0,viewTarget=0,viewCalls=0,viewTimer=0,viewEndTimer=0;
     U viewCheck=0;
     U eruption=0;
@@ -5227,10 +5228,49 @@ static void viewUpdate(){
         smoke.state=3;
     }
 }
+// Native counter begins ship model motion 9 and returns to motion 0
+// while it is alive. This is separate from the lower-screen view pulse.
+static bool motionReady(U &mode){
+    U extra=0,hp=0;
+    if(!smokeLive()||!colourModelRefs(false)||
+       !smokeRead(ship::SHIP_PLAYER+0x24,extra)||extra!=0||
+       !smokeRead(ship::SHIP_PLAYER+0xC0,hp)||!hp||
+       !smokeRead(ship::SHIP_PLAYER+0x3C,mode))return false;
+    mode&=0xFF;return true;
+}
+static void motionUpdate(void *self){
+    using Motion=void(*)(void*,U,U);
+    auto apply=reinterpret_cast<Motion>(uintptr_t(0x0027D894));
+    if(smoke.state==1){
+        smoke.state=4;
+        U before=0;
+        if(!motionReady(before)||before!=0)return;
+        smoke.motionBefore=before;
+        smoke.state=5;
+        apply(self,9,0);++smoke.motionCalls;
+        U v=0;if(!smokeRead(ship::SHIP_PLAYER+0x3C,v))return;
+        smoke.motionAfter=v&0xFF;
+        if(smoke.motionAfter!=9)return;
+        smoke.ticks=0;smoke.state=2;
+    }else if(smoke.state==2){
+        if(++smoke.ticks<160)return;
+        if(!smokeLive()){if(smoke.ticks>=190)smoke.state=5;return;}
+        smoke.state=5;
+        U current=0;if(!motionReady(current))return;
+        smoke.motionFinal=current;
+        if(current==0){smoke.state=3;return;} // native update already reset it
+        if(current!=9)return; // another game motion took over; do not replace it
+        apply(self,0,0);++smoke.motionCalls;
+        U v=0;if(!smokeRead(ship::SHIP_PLAYER+0x3C,v))return;
+        smoke.motionFinal=v&0xFF;
+        if(smoke.motionFinal==0)smoke.state=3;
+    }
+}
 static void smokeUpdate(void *self){
     using Update=void(*)(void*);
     reinterpret_cast<Update>(uintptr_t(SMOKE_ORIGINAL))(self);
     if(uintptr_t(self)!=ship::SHIP_PLAYER)return;
+    if(smoke.motionOnly){motionUpdate(self);return;}
     if(smoke.viewOnly){viewUpdate();return;}
     if(smoke.colourOnly){colourUpdate(self);return;}
     using Create=void(*)(U*,void*,U,U,const void*);
@@ -5355,7 +5395,7 @@ static bool colourCodeGuard(){
     }
     return true;
 }
-static void smokeBegin(bool colour,bool combined=false,bool view=false){
+static void smokeBegin(bool colour,bool combined=false,bool view=false,bool motion=false){
     if(smoke.patched||smoke.fault){MessageBox("先に演出の終了操作を行ってください。異常時は再起動。")();return;}
     if(specialAutoEnabled||specialAutoFault||ammoBoost.active||reflectTrial.active||ammoTrace.active||
        !nameDiagnosticReady(false)){MessageBox("能力自動・個別能力・記録をすべてOFFにしてください。")();return;}
@@ -5385,7 +5425,23 @@ static void smokeBegin(bool colour,bool combined=false,bool view=false){
             }
         }
     }
-    std::string prompt=view?
+    if(motion){
+        const U checks[][2]={
+            {0x0018B5C0,0xE3A01009},{0x0018B5C8,0xEB03C8B1},
+            {0x0018BB80,0xE3A01000},{0x0018BB88,0xEB03C741},
+            {0x0027D894,0xE3510005},{0x0027D8B0,0xEA009D23},
+            {0x002A4D44,0xE92D5FF0},{0x002A4D54,0xE5C0103C},
+            {0x002A4D58,0xE5900024},{0x002A4DE4,0xE0860187},
+            {0x002A4F40,0x3AFFFFA7}
+        };
+        for(const auto &c:checks){
+            U v=0;if(!ship::nativeWord(codeMemory,c[0],v)||v!=c[1]){
+                MessageBox("船の動作処理の命令不一致。変更なし。")();return;
+            }
+        }
+    }
+    std::string prompt=motion?
+        "実験：船の反撃動作9を1回試して通常動作0に戻します。煙・色・ダメージ・下画面の揺れなし。":view?
         "実験：視点効果の候補を1回だけ短時間呼び出します。煙・色・ダメージなし。":combined?
         "実験：白煙→黒煙→橙色の煙・怒りマーク・船体赤色化を連動し、反撃時の煙を1回だけ試して解除します。反撃ダメージ・カメラなし。":colour?
         "実験：船体の色のみ 段階1→2→3→0。約120更新ごとに切り替えます。":
@@ -5402,14 +5458,22 @@ static void smokeBegin(bool colour,bool combined=false,bool view=false){
        !ship::eq(memory,manager,0x00423634)){
         MessageBox("敵専用船を味方にした通常戦闘中に実行。変更なし。")();return;
     }
-    smoke.colourOnly=colour;smoke.combined=combined;smoke.colourActive=false;smoke.viewOnly=view;
+    smoke.colourOnly=colour;smoke.combined=combined;smoke.colourActive=false;smoke.viewOnly=view;smoke.motionOnly=motion;
+    smoke.motionCalls=smoke.motionBefore=smoke.motionAfter=smoke.motionFinal=0;
     smoke.viewCalls=smoke.viewTimer=smoke.viewEndTimer=smoke.viewCheck=0;
     if(view&&!viewRefs(true)){
         MessageBox("視点試験：参照・待機状態を確認できません。変更なし。\n確認段階："+std::to_string(smoke.viewCheck))();return;
     }
     smoke.colourCalls=smoke.colourCheck=smoke.eruption=0;
-    if((colour||combined)&&!colourModelRefs(true)){
+    if((colour||combined||motion)&&!colourModelRefs(true)){
         MessageBox("色試験：モデル確認不可。変更なし。\n確認段階："+std::to_string(smoke.colourCheck))();return;
+    }
+    if(motion){
+        U mode=0,extra=0;
+        if(!smokeRead(ship::SHIP_PLAYER+0x3C,mode)||(mode&0xFF)!=0||
+           !smokeRead(ship::SHIP_PLAYER+0x24,extra)||extra){
+            MessageBox("船の動作試験：通常待機状態ではありません。変更なし。")();return;
+        }
     }
     smoke.root=root;smoke.q=q;smoke.manager=manager;smoke.battle=s;smoke.ticks=0;
     smoke.created=smoke.released=smoke.stage=smoke.done=0;smoke.failedSlot=0xFFFFFFFF;
@@ -5425,13 +5489,14 @@ static void smokeBegin(bool colour,bool combined=false,bool view=false){
         smoke.state=4;smokeRestore();smoke.fault=true;
         MessageBox("試験の準備に失敗。セーブせず再起動してください。")();return;
     }
-    MessageBox(std::string(view?"視点：試験待ち。":combined?"反撃演出連動：試験待ち。":colour?"船体の色：試験待ち。":"煙・怒り3段階：試験待ち。")+
-        (view?"\nメニューを閉じ、攻撃せず10秒程度待ってから状態確認・終了を開いてください。":"\nメニューを閉じ、攻撃せず40秒程度待ってから状態確認・終了を開いてください。"))();
+    MessageBox(std::string(motion?"船の動作：試験待ち。":view?"視点：試験待ち。":combined?"反撃演出連動：試験待ち。":colour?"船体の色：試験待ち。":"煙・怒り3段階：試験待ち。")+
+        ((view||motion)?"\nメニューを閉じ、攻撃せず10秒程度待ってから状態確認・終了を開いてください。":"\nメニューを閉じ、攻撃せず40秒程度待ってから状態確認・終了を開いてください。"))();
 }
 void smokeStart(MenuEntry*){smokeBegin(false);}
 void colourStart(MenuEntry*){smokeBegin(true);}
 void combinedStart(MenuEntry*){smokeBegin(false,true);}
 void viewStart(MenuEntry*){smokeBegin(false,false,true);}
+void motionStart(MenuEntry*){smokeBegin(false,false,false,true);}
 void smokeReport(MenuEntry*){
     U n=smoke.state;
     bool running=n==2||n==6||n==7||n==8||n==9||n==10;
@@ -5442,6 +5507,15 @@ void smokeReport(MenuEntry*){
     if(n==1){smoke.state=4;n=4;}
     bool restored=smokeRestore();
     if(n==5||!restored)smoke.fault=true;
+    if(smoke.motionOnly){
+        std::string msg="船の動作試験：状態 "+std::to_string(n)+
+            "\n動作番号："+std::to_string(smoke.motionBefore)+" → "+std::to_string(smoke.motionAfter)+" → "+std::to_string(smoke.motionFinal)+
+            "\n処理呼出："+std::to_string(smoke.motionCalls)+
+            "\nモデル確認："+std::to_string(smoke.colourCheck)+" / 5"+
+            "\n試験終了："+(restored?std::string("復元済み"):std::string("復元失敗"))+
+            "\n状態3=通常動作確認（演出は目視）\nセーブせず再起動してください。";
+        MessageBox box(msg);box();return;
+    }
     if(smoke.viewOnly){
         std::string msg="視点試験の状態："+std::to_string(n)+
             "\n参照確認："+std::to_string(smoke.viewCheck)+" / 4"+
@@ -5744,7 +5818,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,7,6,"Ship Stats JP - test (v0.7.6)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,7,7,"Ship Stats JP - test (v0.7.7)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -5780,7 +5854,8 @@ int main(void) {
     *shipDiag += new MenuEntry("演出試験：状態確認・終了",nullptr,smokeReport);
     *shipDiag += new MenuEntry("反撃演出：船体の色処理をTXT保存（読取のみ）",nullptr,stageColourExport);
     *shipDiag += new MenuEntry("反撃演出：視点の参照をTXT保存（読取のみ）",nullptr,counterViewExport);
-    *shipDiag += new MenuEntry("反撃演出：視点効果を1回試す（実験）",nullptr,viewStart);
+    *shipDiag += new MenuEntry("反撃演出：下画面の揺れを1回試す（実験）",nullptr,viewStart);
+    *shipDiag += new MenuEntry("反撃演出：船の特殊動作を1回試す（実験）",nullptr,motionStart);
     *shipDiag += new MenuEntry("自動装填：弾の状態をTXT保存（読取のみ）",nullptr,ammoSnapshot);
     *shipDiag += new MenuEntry("弾の軌道：記録開始（読取のみ）",nullptr,ammoTraceStart);
     *shipDiag += new MenuEntry("弾の軌道：記録を終了・TXT保存",nullptr,ammoTraceSave);
