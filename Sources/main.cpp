@@ -7379,7 +7379,7 @@ static void seaCutDispatchExport(MenuEntry*) {
 }
 
 
-// v0.9.18: v0.9.14's native camera invocation has been removed.
+// v0.9.19: v0.9.14's native camera invocation has been removed.
 // Inspect the faulting instructions and resource records while paused.
 // No game writes, native invocations, hooks, or background scans.
 static void seaCutFaultExport(MenuEntry*) {
@@ -7396,14 +7396,14 @@ static void seaCutFaultExport(MenuEntry*) {
     }
     std::string path,filename;
     for(unsigned i=0;i<100;++i){
-        char n[48];std::snprintf(n,sizeof(n),"ship_camera_arguments_%02u.txt",i);
+        char n[48];std::snprintf(n,sizeof(n),"ship_camera_dispatch_path_%02u.txt",i);
         filename=n;path="/luma/plugins/000400000005C300/"+filename;
         int e=File::Exists(path);if(e==0)break;
         if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}
         path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.9.18 - camera fault investigation, read only\n";
+    std::string out="Slime MoriMori 3 JP v0.9.19 - camera fault investigation, read only\n";
     out+="PREVIOUS_FAULT_PC=002FA6C0 LR=00295E20 FAR=00000014\n";
     out+="OWNER="+hex8(owner)+" STATE="+hex8(o[9])+" CAM="+hex8(o[7])+
         " SECOND="+hex8(o[8])+" RECORD_BEGIN="+hex8(o[3])+" END="+hex8(o[4])+"\n";
@@ -7514,7 +7514,7 @@ static void seaCutFaultExport(MenuEntry*) {
             }
         }
     }
-    // v0.9.18: inspect the live Normal binding and its paired controllers.
+    // v0.9.19: inspect the live Normal binding and its paired controllers.
     // These are candidate argument objects, not a validated native ABI.
     // No invocation, patch, or game-memory write is performed.
     out+="\nARGUMENT_CANDIDATES_READ_ONLY\n";
@@ -7564,6 +7564,27 @@ static void seaCutFaultExport(MenuEntry*) {
                 specialCodeWindow(out,fn,0x80,unread);
             }
         }
+    }
+    // v0.9.19: locate direct callers of the dispatcher in the validated JP code range.
+    // No hooks, native calls or game-memory writes. Static call sites are not live arguments.
+    out+="\nDISPATCH_PATH_READ_ONLY\n";
+    unsigned callerCount=0;
+    for(U a=0x00100000;a<0x003F7000 && callerCount<96;a+=4){
+        U w=0;if(!ship::nativeWord(codeMemory,a,w))continue;
+        if((w>>28)==15||(w&0x0F000000)!=0x0B000000)continue;
+        int32_t d=static_cast<int32_t>((w&0x00FFFFFF)<<8)>>6;
+        U dest=a+8+d;
+        if(dest!=0x00295D68&&dest!=0x002A41F0&&dest!=0x002FA69C)continue;
+        ++callerCount;
+        out+="DIRECT_CALL "+hex8(a)+" -> "+hex8(dest)+"\n";
+        specialCodeWindow(out,a-0x40,0x60,unread);
+    }
+    out+="DIRECT_CALL_COUNT="+std::to_string(callerCount)+"\n";
+    for(U p:argNodes){
+        U vt=0,anim=0;
+        if(!smokeRead(p,vt)||vt!=0x0044E688||!smokeRead(p+0x54,anim))continue;
+        out+="CONTROLLER="+hex8(p)+" STORED_ARG="+hex8(anim)+"\n";
+        if(anim){U tag=0;if(smokeRead(anim,tag))out+="STORED_ARG_TAG="+hex8(tag)+"\n";}
     }
     // Read the two fault frames, their dispatch, lookup, strings, and
     // bounded direct targets. These are addresses in the user diagnostic.
@@ -7871,7 +7892,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,18,"Ship Stats JP - test (v0.9.18)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,19,"Ship Stats JP - test (v0.9.19)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -7920,7 +7941,7 @@ int main(void) {
     *shipDiag += new MenuEntry("上画面視点：戦闘カメラ制御をTXT保存（読取のみ）",nullptr,cameraControlExport);
     *shipDiag += new MenuEntry("上画面視点：参照元をTXT保存（読取のみ）",nullptr,cameraOwnerExport);
     *shipDiag += new MenuEntry("視点：全カメラをTXT保存（読取のみ）",nullptr,cameraAllExport);
-    *shipDiag += new MenuEntry("反撃演出：再生引数をTXT保存（読取のみ）",nullptr,seaCutFaultExport);
+    *shipDiag += new MenuEntry("反撃演出：呼び出し経路をTXT保存（読取のみ）",nullptr,seaCutFaultExport);
     *shipDiag += new MenuEntry("反撃演出：カメラ切替処理をTXT保存（読取のみ）",nullptr,seaCutDispatchExport);
     *shipDiag += new MenuEntry("海上視点：内部座標・行列調査（読取のみ）",nullptr,seaGraphExport);
     *shipDiag += new MenuEntry("上画面視点：高さ変更を1回試す（実験）",nullptr,upperEyeStart);
