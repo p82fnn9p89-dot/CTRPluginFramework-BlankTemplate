@@ -6145,7 +6145,7 @@ static void cameraCodeExport(MenuEntry*){
     }}
     std::string path,filename;
     for(U i=0;i<100;++i){
-        char n[48];std::snprintf(n,sizeof(n),"ship_camera_code_%02u.txt",i);
+        char n[48];std::snprintf(n,sizeof(n),"ship_camera_code_%02u.txt",unsigned(i));
         filename=n;path="/luma/plugins/000400000005C300/"+filename;
         int e=File::Exists(path);if(e==0)break;
         if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}
@@ -6158,9 +6158,9 @@ static void cameraCodeExport(MenuEntry*){
     const U literals[]={0x004D5BFC,0x0042D048,0x0042FD14};
     const U calls[]={0x0016935C,0x001F1EC8,0x0021EB24,0x0021E8C4,0x0021E95C,0x0021E8E0};
     constexpr U NL=sizeof(literals)/sizeof(literals[0]),NC=sizeof(calls)/sizeof(calls[0]);
-    U counts[NL+NC]={},kept[NL+NC]={},unread=0,pages=0,missing=0,self=0;
+    unsigned counts[NL+NC]={},kept[NL+NC]={},unread=0,pages=0,missing=0,self=0;
     std::vector<U> contexts;
-    std::string out="Slime MoriMori 3 JP v0.8.3 - camera owner references, read only\n";
+    std::string out="Slime MoriMori 3 JP v0.8.4 - camera owner references, read only\n";
     alignas(4) uint8_t raw[4096];
     for(U page=begin;page<end;page+=4096){
         bool exec=false;if(!codeMemory.page(page,raw,exec)){++missing;continue;}++pages;
@@ -6326,7 +6326,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,8,3,"Ship Stats JP - test (v0.8.3)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,8,4,"Ship Stats JP - test (v0.8.4)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
