@@ -6573,6 +6573,108 @@ static void cameraWriterExport(MenuEntry*) {
                "\n書き込みなし")();
 }
 
+
+// v0.9.4: follow the XYZ writer observed in the v0.9.3 report.
+// One paused read-only export. No patch, native invocation, or frame hook.
+static void cameraCallerExport(MenuEntry*) {
+    if(!nameDiagnosticReady(false)||!cameraTraceIdle()||cameraTrace.active||
+       eyeTrial.pending||!specialCodeGuard()||!specialBattlePair()||!Process::IsPaused()){
+        MessageBox("船バトル中に自動機能・試験・記録を停止して実行してください。")();return;
+    }
+    const U guards[][2]={{0x00450030,0x0034031C},{0x0023B3E4,0xE8950007},
+        {0x0023B3E8,0xE284302C},{0x0023B3F0,0xE8830007},{0x0023B42C,0xED840A14},
+        {0x0023B488,0xE5940010}};
+    for(const auto &g:guards){
+        U w=0;if(!ship::nativeWord(codeMemory,g[0],w)||w!=g[1]){
+            MessageBox("座標処理の固定命令が一致しません。")();return;
+        }
+    }
+    std::string path,filename;
+    for(unsigned i=0;i<100;++i){
+        char n[48];std::snprintf(n,sizeof(n),"ship_camera_caller_%02u.txt",i);
+        filename=n;path="/luma/plugins/000400000005C300/"+filename;
+        int e=File::Exists(path);if(e==0)break;
+        if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}
+        path.clear();
+    }
+    if(path.empty()){MessageBox("出力先が満杯です。")();return;}
+    if(!MessageBox("座標を書き込む処理の呼出元を検索します。\n読み取りのみ実行しますか？",DialogType::DialogYesNo)())return;
+    if(!Process::IsPaused()||!cameraTraceIdle()||!specialBattlePair())return;
+    U entry=0;
+    for(U a=0x0023B3E4;a>=0x0023B000;a-=4){
+        U w=0;if(!ship::nativeWord(codeMemory,a,w))break;
+        if((w&0xFFFF4000)==0xE92D4000){entry=a;break;}
+    }
+    std::string out="Slime MoriMori 3 JP v0.9.4 - XYZ writer and caller candidates, read only\n";
+    out+="STORE=0023B3F0 POSSIBLE_ENTRY="+hex8(entry)+"\n";
+    unsigned unread=0,pages=0,missing=0;
+    // Complete adjacent camera routines and the known scene wrapper.
+    cameraWriterWindow(out,0x0023A800,0x1C00,unread);
+    cameraWriterWindow(out,0x001F1E80,0x680,unread);
+    cameraWriterWindow(out,0x0028BE00,0x500,unread);
+    cameraWriterWindow(out,0x00169C40,0x300,unread);
+    cameraWriterWindow(out,0x00450030,0x40,unread);
+    struct Ref {U addr,dest,op,kind,group;};
+    std::vector<Ref> refs;
+    unsigned total[4]={},kept[4]={};
+    const unsigned cap[4]={96,128,96,64};
+    alignas(4) U words[1024]={};
+    for(U page=0x00100000;page<0x004D0000;page+=4096){
+        if(!Process::IsPaused()){MessageBox("一時停止解除。診断中止。")();return;}
+        bool exec=false;
+        if(!codeMemory.page(page,reinterpret_cast<uint8_t*>(words),exec)){++missing;continue;}
+        ++pages;
+        for(unsigned i=0;i<1024;++i){
+            U a=page+4*i,w=words[i],dst=0,kind=0;
+            if(page<0x003F7000&&(w>>28)!=15&&(w&0x0E000000)==0x0A000000){
+                int64_t off=w&0xFFFFFF;if(off&0x800000)off-=0x1000000;
+                int64_t dest=int64_t(a)+8+off*4;
+                if(dest>=0x00100000&&dest<0x003F7000){
+                    dst=U(dest);kind=(w&0x01000000)?1:2;
+                }
+            }else if(w>=0x0023A800&&w<0x0023C308&&!(w&3)){
+                dst=w;kind=3; // possible absolute method pointer
+            }
+            if(!dst)continue;
+            U group=0;
+            if(entry&&dst==entry)group=0;
+            else if(dst>=0x0023B000&&dst<=0x0023B3E4)group=1;
+            else if(dst>=0x0023A800&&dst<0x0023C308)group=2;
+            else if(dst==0x001F1EC8||dst==0x002CD650||dst==0x00169D60||dst==0x0028BF98)group=3;
+            else continue;
+            // Ignore internal branches except direct subroutine calls.
+            if(kind==2&&a>=0x0023A800&&a<0x0023C308)continue;
+            ++total[group];
+            if(kept[group]>=cap[group])continue;
+            ++kept[group];refs.push_back({a,dst,w,kind,group});
+        }
+    }
+    std::vector<U> windows;
+    for(const auto &r:refs){
+        out+="REF G="+std::to_string(r.group)+" KIND="+std::to_string(r.kind)+" A="+hex8(r.addr)+
+             " DEST="+hex8(r.dest)+" OP="+hex8(r.op)+"\n";
+        U ctx=r.addr&~U(0x3F);
+        if(ctx>=0x00100080)ctx-=0x80;
+        if(ctx>0x004CFE80)ctx=0x004CFE80;
+        windows.push_back(ctx);
+    }
+    for(unsigned k=0;k<4;++k)
+        out+="COUNT G="+std::to_string(k)+" TOTAL="+std::to_string(total[k])+" KEPT="+std::to_string(kept[k])+"\n";
+    std::sort(windows.begin(),windows.end());
+    U start=0,stop=0;
+    for(U a:windows){
+        if(stop&&a>stop){cameraWriterWindow(out,start,stop-start,unread);start=stop=0;}
+        if(!stop)start=a;
+        stop=std::max(stop,a+0x180);
+    }
+    if(stop)cameraWriterWindow(out,start,stop-start,unread);
+    out+="PAGES="+std::to_string(pages)+" MISSING="+std::to_string(missing)+" UNREAD="+std::to_string(unread)+"\n";
+    if(!tableSave(path,out)){MessageBox("TXT保存失敗。")();return;}
+    MessageBox("TXT保存成功\n"+filename+"\n処理入口候補："+hex8(entry)+
+               "\n直接参照候補："+std::to_string(kept[0])+
+               "\n検索済ページ："+std::to_string(pages)+"\n書き込みなし")();
+}
+
 static std::string hex16(uint16_t v) {
     char buf[8]; std::snprintf(buf,sizeof(buf),"%04X",unsigned(v)); return std::string(buf);
 }
@@ -6687,7 +6789,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,3,"Ship Stats JP - test (v0.9.3)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,4,"Ship Stats JP - test (v0.9.4)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -6732,6 +6834,7 @@ int main(void) {
     *shipDiag += new MenuEntry("カメラ記録終了・TXT保存",nullptr,cameraTraceSave);
     *shipDiag += new MenuEntry("反撃演出：カメラ本体と制御処理をTXT保存（読取のみ）",nullptr,cameraCodeExport);
     *shipDiag += new MenuEntry("上画面視点：座標設定処理をTXT保存（読取のみ）",nullptr,cameraWriterExport);
+    *shipDiag += new MenuEntry("上画面視点：座標処理の呼出元をTXT保存（読取のみ）",nullptr,cameraCallerExport);
     *shipDiag += new MenuEntry("上画面視点：高さ変更を1回試す（実験）",nullptr,upperEyeStart);
     *shipDiag += new MenuEntry("上画面視点：状態確認・終了",nullptr,upperEyeReport);
     eyeRunner=new MenuEntry("上画面視点記録処理（操作不要）",upperEyeRun);
