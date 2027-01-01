@@ -5055,6 +5055,10 @@ struct SmokeProbe {
     bool patched=false, fault=false;
     bool colourOnly=false,combined=false,colourActive=false,viewOnly=false,motionOnly=false;
     U motionCalls=0,motionBefore=0,motionAfter=0,motionFinal=0;
+    bool cutOnly=false;
+    U cutOwner=0,cutCam=0,cutChild=0,cutResource=0,cutAsset=0,cutBinding=0;
+    U cutBefore=0xFFFFFFFF,cutAfter=0xFFFFFFFF,cutFinal=0xFFFFFFFF,cutCalls=0,cutCheck=0;
+    bool cutForced=false;
     bool nativeLock=false,lockOwned=false;
     U lockBefore=0xFFFFFFFF,lockDuring=0xFFFFFFFF,lockFinal=0xFFFFFFFF;
     U viewScene=0,viewObject=0,viewOwner=0,viewTarget=0,viewCalls=0,viewTimer=0,viewEndTimer=0;
@@ -5402,10 +5406,93 @@ static void lockedMotionUpdate(void *self){
     }
 }
 
+// v0.9.14: native counter camera request (12,0) observed at 0018BB18.
+// The priority table, resource lookup and animation dispatch are verified.
+// Use the existing one-shot game-thread callback, never write matrices.
+static bool cutRefs(bool capture,U &state){
+    U owner=0,o[10]={},c[0x70/4]={},child[5]={},asset=0,assetData=0;
+    smoke.cutCheck=0;
+    if(!reflectReadGlobal(0x004D5BA8,owner)||!ammoRead(owner,o,sizeof(o))||
+       o[0]!=0x00423624||o[1]!=0x0044FE9C||o[2]!=0x004B7394||
+       o[6]!=0x08151190||o[7]==o[8]||!o[3]||o[4]<o[3]||
+       o[4]-o[3]!=24)return false;
+    state=o[9];
+    smoke.cutCheck=1;
+    // +26 selects one of two 12-byte shared resource records.
+    U index=(state>>16)&0xFF;
+    if(index>=2||!ammoRead(o[3]+12*index,&asset,4)||!asset||
+       !smokeRead(asset+0x24,assetData)||!assetData)return false;
+    smoke.cutCheck=2;
+    if(!ammoRead(o[7],c,sizeof(c))||c[0]!=0x00450030||
+       c[1]!=0x004B7394||!c[0x64/4]||
+       !ammoRead(c[4],child,sizeof(child))||child[0]!=0x0044ED64||
+       child[1]!=0x004B7394||child[4]!=c[4]||!child[2])return false;
+    smoke.cutCheck=3;
+    if(capture){
+        if((state&0xFFFF)!=0)return false;
+        smoke.cutOwner=owner;smoke.cutCam=o[7];smoke.cutChild=c[4];
+        smoke.cutResource=asset;smoke.cutAsset=assetData;
+        smoke.cutBinding=c[0x64/4];smoke.cutBefore=state;
+    }else if(owner!=smoke.cutOwner||o[7]!=smoke.cutCam||c[4]!=smoke.cutChild||
+             asset!=smoke.cutResource||assetData!=smoke.cutAsset||
+             (state&0xFFFF0000)!=(smoke.cutBefore&0xFFFF0000))return false;
+    smoke.cutCheck=4;return true;
+}
+static bool cutCodeGuard(){
+    const U checks[][2]={
+        {0x0018BB08,0xE59F00AC},{0x0018BB0C,0xE3A02000},
+        {0x0018BB10,0xE3A0100C},{0x0018BB14,0xE5900000},
+        {0x0018BB18,0xEB0461B4},{0x0018BBBC,0x004D5BA8},
+        {0x002A41F0,0xE92D4010},{0x002A41F4,0xE3520000},
+        {0x002A420C,0xE7900101},{0x002A4218,0xE5C41024},
+        {0x002A4224,0xEBFF8DCF},{0x002A4248,0xEAFF70C4},
+        {0x002A4250,0x003F9D18},{0x002A4254,0x003F9CE4},
+        {0x003F9CE4,0x0045935E},{0x003F9D14,0x00459371},
+        {0x003F9D18,0},{0x003F9D48,7},{0x00280560,0xE92D43F8},
+        {0x00185E4C,0xE92D4070}};
+    for(const auto &g:checks){
+        U v=0;if(!ship::nativeWord(codeMemory,g[0],v)||v!=g[1])return false;
+    }
+    return true;
+}
+static void cutUpdate(){
+    using Cut=void(*)(void*,U,U);
+    auto apply=reinterpret_cast<Cut>(uintptr_t(0x002A41F0));
+    if(smoke.state==1){
+        smoke.state=4;
+        U state=0;
+        if(!smokeLive()||!cutRefs(false,state)||state!=smoke.cutBefore)return;
+        smoke.state=5;
+        apply(reinterpret_cast<void*>(uintptr_t(smoke.cutOwner)),12,0);
+        ++smoke.cutCalls;
+        // Binding may legitimately change as the native animation starts.
+        if(!smokeRead(smoke.cutOwner+0x24,smoke.cutAfter))return;
+        if((smoke.cutAfter&0xFF)!=12)return;
+        smoke.ticks=0;smoke.state=2;
+    }else if(smoke.state==2){
+        if(++smoke.ticks%12)return;
+        U state=0;
+        if(!smokeLive()||!cutRefs(false,state)){smoke.state=5;return;}
+        smoke.cutFinal=state;
+        U mode=state&0xFF;
+        if(mode==0||mode==1){smoke.state=3;return;}
+        if(mode!=12){smoke.state=4;return;} // unrelated game cut: leave it alone
+        if(smoke.ticks<360)return;
+        // Only reset our still-active cut, with no other queued cut.
+        smoke.state=5;
+        if((state&0xFFFF)!=12)return;
+        smoke.cutForced=true;
+        apply(reinterpret_cast<void*>(uintptr_t(smoke.cutOwner)),0,1);
+        ++smoke.cutCalls;
+        if(smokeRead(smoke.cutOwner+0x24,smoke.cutFinal)&&
+           (smoke.cutFinal&0xFF)==0)smoke.state=3;
+    }
+}
 static void smokeUpdate(void *self){
     using Update=void(*)(void*);
     reinterpret_cast<Update>(uintptr_t(SMOKE_ORIGINAL))(self);
     if(uintptr_t(self)!=ship::SHIP_PLAYER)return;
+    if(smoke.cutOnly){cutUpdate();return;}
     if(smoke.nativeLock){lockedMotionUpdate(self);return;}
     if(smoke.motionOnly){motionUpdate(self);return;}
     if(smoke.viewOnly){viewUpdate();return;}
@@ -5532,13 +5619,14 @@ static bool colourCodeGuard(){
     }
     return true;
 }
-static void smokeBegin(bool colour,bool combined=false,bool view=false,bool motion=false,bool nativeLock=false){
+static void smokeBegin(bool colour,bool combined=false,bool view=false,bool motion=false,bool nativeLock=false,bool cut=false){
     if(smoke.patched||smoke.fault){MessageBox("先に演出の終了操作を行ってください。異常時は再起動。")();return;}
     if(specialAutoEnabled||specialAutoFault||ammoBoost.active||reflectTrial.active||ammoTrace.active||
        !nameDiagnosticReady(false)){MessageBox("能力自動・個別能力・記録をすべてOFFにしてください。")();return;}
     if(!smokeCodeGuard()||!specialCodeGuard()||((colour||combined)&&!colourCodeGuard())){
         MessageBox("演出の確認済み命令と不一致。変更なし。")();return;
     }
+    if(cut&&!cutCodeGuard()){MessageBox("カメラ切替の命令が一致しません。変更なし。")();return;}
     if(combined){
         const U checks[][2]={{0x0018BACC,0xE24F0F62},{0x0018BADC,0xE3A0208C},
             {0x0018BAE8,0xEB046428},{0x0018B94C,0x5F666645},{0x0018B950,0x31305053}};
@@ -5589,7 +5677,7 @@ static void smokeBegin(bool colour,bool combined=false,bool view=false,bool moti
             }
         }
     }
-    std::string prompt=nativeLock?
+    std::string prompt=cut?"実験：ゲーム本来の反撃カメラ番号12を1回呼び出します。船体・煙・ダメージは変更しません。":nativeLock?
         "実験：反撃動作9＋本来の動作制御フラグを一時使用します。下画面の揺れ・色・煙・ダメージは追加しません。":motion?
         "実験：船の反撃動作9を1回試して通常動作0に戻します。煙・色・ダメージ・下画面の揺れなし。":view?
         "実験：視点効果の候補を1回だけ短時間呼び出します。煙・色・ダメージなし。":combined?
@@ -5607,6 +5695,12 @@ static void smokeBegin(bool colour,bool combined=false,bool view=false,bool moti
        !reflectReadGlobal(0x004D5BAC,manager)||!ship::reflectRam(manager,0x40)||
        !ship::eq(memory,manager,0x00423634)){
         MessageBox("敵専用船を味方にした通常戦闘中に実行。変更なし。")();return;
+    }
+    smoke.cutOnly=cut;smoke.cutCalls=smoke.cutCheck=0;smoke.cutForced=false;
+    smoke.cutBefore=smoke.cutAfter=smoke.cutFinal=0xFFFFFFFF;
+    U cutState=0;
+    if(cut&&(!cutCodeGuard()||!cutRefs(true,cutState))){
+        MessageBox("カメラ切替：通常待機・読み込み確認不可。変更なし。\n確認段階："+std::to_string(smoke.cutCheck))();return;
     }
     smoke.colourOnly=colour;smoke.combined=combined;smoke.colourActive=false;smoke.viewOnly=view;smoke.motionOnly=motion;
     smoke.motionCalls=smoke.motionBefore=smoke.motionAfter=smoke.motionFinal=0;
@@ -5647,8 +5741,8 @@ static void smokeBegin(bool colour,bool combined=false,bool view=false,bool moti
         smoke.state=4;smokeRestore();smoke.fault=true;
         MessageBox("試験の準備に失敗。セーブせず再起動してください。")();return;
     }
-    MessageBox(std::string(motion?"船の動作：試験待ち。":view?"視点：試験待ち。":combined?"反撃演出連動：試験待ち。":colour?"船体の色：試験待ち。":"煙・怒り3段階：試験待ち。")+
-        (nativeLock?"\nメニューを閉じ、攻撃せず15秒程度待ってから状態確認・終了を開いてください。":(view||motion)?"\nメニューを閉じ、攻撃せず10秒程度待ってから状態確認・終了を開いてください。":"\nメニューを閉じ、攻撃せず40秒程度待ってから状態確認・終了を開いてください。"))();
+    MessageBox(std::string(cut?"反撃カメラ：試験待ち。":motion?"船の動作：試験待ち。":view?"視点：試験待ち。":combined?"反撃演出連動：試験待ち。":colour?"船体の色：試験待ち。":"煙・怒り3段階：試験待ち。")+
+        (cut?"\nメニューを閉じ、攻撃せず20秒程度待ってから状態確認・終了を開いてください。":nativeLock?"\nメニューを閉じ、攻撃せず15秒程度待ってから状態確認・終了を開いてください。":(view||motion)?"\nメニューを閉じ、攻撃せず10秒程度待ってから状態確認・終了を開いてください。":"\nメニューを閉じ、攻撃せず40秒程度待ってから状態確認・終了を開いてください。"))();
 }
 void smokeStart(MenuEntry*){smokeBegin(false);}
 void colourStart(MenuEntry*){smokeBegin(true);}
@@ -5666,6 +5760,18 @@ void smokeReport(MenuEntry*){
     if(n==1){smoke.state=4;n=4;}
     bool restored=smokeRestore();
     if(n==5||!restored)smoke.fault=true;
+    if(smoke.cutOnly){
+        std::string msg="反撃カメラ試験：状態 "+std::to_string(n)+
+            "\n演出番号："+std::to_string(smoke.cutBefore&0xFF)+" → "+std::to_string(smoke.cutAfter&0xFF)+" → "+std::to_string(smoke.cutFinal&0xFF)+
+            "\n状態語："+hex8(smoke.cutAfter)+" / "+hex8(smoke.cutFinal)+
+            "\n経過更新："+std::to_string(smoke.ticks)+
+            "\n処理呼出："+std::to_string(smoke.cutCalls)+
+            "\n通常復帰："+(smoke.cutForced?std::string("補助呼出"):std::string("自動・未確定"))+
+            "\n参照確認："+std::to_string(smoke.cutCheck)+" / 4"+
+            "\nフック解除："+(restored?std::string("済み"):std::string("失敗"))+
+            "\n状態3=通常視点へ復帰（演出は目視）\nセーブせず再起動してください。";
+        MessageBox box(msg);box();return;
+    }
     if(smoke.nativeLock){
         std::string msg="反撃動作フラグ試験：状態 "+std::to_string(n)+
             "\n動作番号："+std::to_string(smoke.motionBefore)+" → "+std::to_string(smoke.motionAfter)+" → "+std::to_string(smoke.motionFinal)+
@@ -7378,6 +7484,13 @@ static void seaCutDispatchExport(MenuEntry*) {
     MessageBox("TXT保存成功\n"+filename+"\n読み取りのみ・変更なし")();
 }
 
+static void cutStart(MenuEntry*){
+    if(!Process::IsPaused()||!cameraTraceIdle()||cameraTrace.active||eyeTrial.pending){
+        MessageBox("先に自動機能・記録・試験をすべて停止してください。")();return;
+    }
+    smokeBegin(false,false,false,false,false,true);
+}
+
 // v0.9.11: inspect the candidate's child transforms and the owners of all
 // view matrices, including embedded matrices with no direct pointer reference.
 // One paused export; no writes, native calls, or per-frame scan.
@@ -7655,7 +7768,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,13,"Ship Stats JP - test (v0.9.13)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,14,"Ship Stats JP - test (v0.9.14)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -7704,6 +7817,7 @@ int main(void) {
     *shipDiag += new MenuEntry("上画面視点：戦闘カメラ制御をTXT保存（読取のみ）",nullptr,cameraControlExport);
     *shipDiag += new MenuEntry("上画面視点：参照元をTXT保存（読取のみ）",nullptr,cameraOwnerExport);
     *shipDiag += new MenuEntry("視点：全カメラをTXT保存（読取のみ）",nullptr,cameraAllExport);
+    *shipDiag += new MenuEntry("反撃演出：本来のカメラ切替を1回試す（実験）",nullptr,cutStart);
     *shipDiag += new MenuEntry("反撃演出：カメラ切替処理をTXT保存（読取のみ）",nullptr,seaCutDispatchExport);
     *shipDiag += new MenuEntry("海上視点：内部座標・行列調査（読取のみ）",nullptr,seaGraphExport);
     *shipDiag += new MenuEntry("上画面視点：高さ変更を1回試す（実験）",nullptr,upperEyeStart);
