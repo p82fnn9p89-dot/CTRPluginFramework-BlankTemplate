@@ -7302,6 +7302,82 @@ static void cameraAllExport(MenuEntry*) {
                "\n読み取りのみ")();
 }
 
+
+// v0.9.13: the original counter calls a sea-camera owner dispatch.
+// Export the dispatch, animation table, and nearby branch targets while
+// paused. No native calls, writes, hooks, or live sampling.
+static void seaCutDispatchExport(MenuEntry*) {
+    if(!nameDiagnosticReady(false)||!cameraTraceIdle()||cameraTrace.active||
+       eyeTrial.pending||!specialCodeGuard()||!specialBattlePair()||!Process::IsPaused()){
+        MessageBox("船バトル中に自動機能・試験・記録を停止してください。")();return;
+    }
+    const U guards[][2]={{0x0018BB08,0xE59F00AC},{0x0018BB0C,0xE3A02000},
+        {0x0018BB10,0xE3A0100C},{0x0018BB14,0xE5900000},
+        {0x0018BB18,0xEB0461B4},{0x0018BBBC,0x004D5BA8}};
+    for(const auto &g:guards){
+        U v=0;if(!ship::nativeWord(codeMemory,g[0],v)||v!=g[1]){
+            MessageBox("反撃時のカメラ呼出命令が一致しません。変更なし。")();return;
+        }
+    }
+    U owner=0,o[10]={},c[0x70/4]={},child[0x1A8/4]={};
+    if(!reflectReadGlobal(0x004D5BA8,owner)||!ammoRead(owner,o,sizeof(o))||
+       o[0]!=0x00423624||o[1]!=0x0044FE9C||
+       !ammoRead(o[7],c,sizeof(c))||c[0]!=0x00450030||
+       !ammoRead(c[4],child,sizeof(child))||child[0]!=0x0044ED64){
+        MessageBox("海上カメラの管理先を確認できません。変更なし。")();return;
+    }
+    std::string path,filename;
+    for(unsigned i=0;i<100;++i){
+        char n[48];std::snprintf(n,sizeof(n),"ship_camera_dispatch_%02u.txt",i);
+        filename=n;path="/luma/plugins/000400000005C300/"+filename;
+        int e=File::Exists(path);if(e==0)break;
+        if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}
+        path.clear();
+    }
+    if(path.empty()){MessageBox("出力先が満杯です。")();return;}
+    std::string out="Slime MoriMori 3 JP v0.9.13 - native camera dispatch, read only\n";
+    out+="COUNTER_CALL=0018BB18 TARGET=002A41F0 ARG1=0000000C ARG2=00000000\n";
+    out+="OWNER="+hex8(owner)+" STATE_WORD="+hex8(o[9])+
+        " CAM="+hex8(o[7])+" OTHER="+hex8(o[8])+" CHILD="+hex8(c[4])+"\n";
+    unsigned unread=0;
+    specialRamWindow(out,owner,0x28,unread);
+    specialRamWindow(out,o[7],0x70,unread);
+    specialRamWindow(out,c[4],0x1A8,unread);
+    const U windows[][2]={{0x0018BA80,0x140},{0x002A41D0,0x300},
+        {0x00185C68,0x5A0},{0x003F9CE4,0xB0},{0x00423624,0x40},
+        {0x0027FCB0,0x200},{0x002A52F0,0x100}};
+    for(const auto &w:windows)specialCodeWindow(out,w[0],w[1],unread);
+    // Only direct branches and PC-relative literal loads from the dispatch
+    // and camera state selection; never walk the heap or execute a target.
+    std::vector<U> targets,literals;
+    const U ranges[][2]={{0x002A41EC,0x002A4350},{0x00185E4C,0x00185FC0},
+        {0x00186060,0x00186228}};
+    for(const auto &r:ranges)for(U a=r[0];a<r[1];a+=4){
+        U w=0;if(!ship::nativeWord(codeMemory,a,w)){++unread;continue;}
+        if((w>>28)!=15&&(w&0x0E000000)==0x0A000000){
+            int32_t displacement=static_cast<int32_t>((w&0x00FFFFFF)<<8)>>6;
+            U dest=a+8+displacement;
+            if(dest>=0x00100000&&dest<0x003F7000&&
+               (dest<r[0]||dest>=r[1])&&targets.size()<32&&
+               std::find(targets.begin(),targets.end(),dest)==targets.end()){
+                targets.push_back(dest);out+="BRANCH "+hex8(a)+" -> "+hex8(dest)+"\n";
+            }
+        }
+        if((w&0x0F7F0000)==0x051F0000){
+            U at=(w&0x00800000)?a+8+(w&0xFFF):a+8-(w&0xFFF);
+            U v=0;if(!ship::nativeWord(codeMemory,at,v))continue;
+            out+="LITERAL "+hex8(a)+" -> "+hex8(at)+" = "+hex8(v)+"\n";
+            if(v>=0x003F7000&&v<0x004D5000&&!(v&3)&&literals.size()<16&&
+               std::find(literals.begin(),literals.end(),v)==literals.end())literals.push_back(v);
+        }
+    }
+    for(U p:targets)specialCodeWindow(out,p,0x100,unread);
+    for(U p:literals)specialCodeWindow(out,p,0x80,unread);
+    out+="UNREAD_WORDS="+std::to_string(unread)+"\n";
+    if(!tableSave(path,out)){MessageBox("TXT保存失敗。")();return;}
+    MessageBox("TXT保存成功\n"+filename+"\n読み取りのみ・変更なし")();
+}
+
 // v0.9.11: inspect the candidate's child transforms and the owners of all
 // view matrices, including embedded matrices with no direct pointer reference.
 // One paused export; no writes, native calls, or per-frame scan.
@@ -7579,7 +7655,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,12,"Ship Stats JP - test (v0.9.12)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,13,"Ship Stats JP - test (v0.9.13)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -7628,6 +7704,7 @@ int main(void) {
     *shipDiag += new MenuEntry("上画面視点：戦闘カメラ制御をTXT保存（読取のみ）",nullptr,cameraControlExport);
     *shipDiag += new MenuEntry("上画面視点：参照元をTXT保存（読取のみ）",nullptr,cameraOwnerExport);
     *shipDiag += new MenuEntry("視点：全カメラをTXT保存（読取のみ）",nullptr,cameraAllExport);
+    *shipDiag += new MenuEntry("反撃演出：カメラ切替処理をTXT保存（読取のみ）",nullptr,seaCutDispatchExport);
     *shipDiag += new MenuEntry("海上視点：内部座標・行列調査（読取のみ）",nullptr,seaGraphExport);
     *shipDiag += new MenuEntry("上画面視点：高さ変更を1回試す（実験）",nullptr,upperEyeStart);
     *shipDiag += new MenuEntry("上画面視点：元座標の高さ変更（実験）",nullptr,upperChildStart);
