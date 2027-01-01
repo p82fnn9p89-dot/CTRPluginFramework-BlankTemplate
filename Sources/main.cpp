@@ -7379,7 +7379,7 @@ static void seaCutDispatchExport(MenuEntry*) {
 }
 
 
-// v0.9.15: v0.9.14's native camera invocation has been removed.
+// v0.9.16: v0.9.14's native camera invocation has been removed.
 // Inspect the faulting instructions and resource records while paused.
 // No game writes, native invocations, hooks, or background scans.
 static void seaCutFaultExport(MenuEntry*) {
@@ -7396,21 +7396,21 @@ static void seaCutFaultExport(MenuEntry*) {
     }
     std::string path,filename;
     for(unsigned i=0;i<100;++i){
-        char n[48];std::snprintf(n,sizeof(n),"ship_camera_fault_%02u.txt",i);
+        char n[48];std::snprintf(n,sizeof(n),"ship_camera_resource_%02u.txt",i);
         filename=n;path="/luma/plugins/000400000005C300/"+filename;
         int e=File::Exists(path);if(e==0)break;
         if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}
         path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.9.15 - camera fault investigation, read only\n";
-    out+="FAULT_PC=002FA6C0 LR=00295E20 FAR=00000014\n";
+    std::string out="Slime MoriMori 3 JP v0.9.16 - camera fault investigation, read only\n";
+    out+="PREVIOUS_FAULT_PC=002FA6C0 LR=00295E20 FAR=00000014\n";
     out+="OWNER="+hex8(owner)+" STATE="+hex8(o[9])+" CAM="+hex8(o[7])+
         " SECOND="+hex8(o[8])+" RECORD_BEGIN="+hex8(o[3])+" END="+hex8(o[4])+"\n";
     unsigned unread=0;
     std::vector<U> seen;
     auto dump=[&](const std::string &label,U p,U n){
-        if(!p||seen.size()>=32||!n||n>0x200||
+        if(!p||seen.size()>=96||!n||n>0x200||
            std::find(seen.begin(),seen.end(),p)!=seen.end())return;
         U v=0;if(!smokeRead(p,v)){out+="RAM_UNREAD "+label+" "+hex8(p)+"\n";return;}
         seen.push_back(p);
@@ -7430,11 +7430,39 @@ static void seaCutFaultExport(MenuEntry*) {
             if(!smokeRead(o[3]+12*i,p))continue;
             out+="RESOURCE_RECORD "+std::to_string(i)+" = "+hex8(p)+"\n";
             dump("RESOURCE_RECORD_OBJECT",p,0x80);
+            // CGFX offsets are relative to the field, not absolute pointers.
             if(p&&smokeRead(p+0x24,data)){
-                out+="RESOURCE_DATA="+hex8(data)+"\n";dump("RESOURCE_DATA",data,0x100);
-                if(data&&smokeRead(data+0x80,dict)){
-                    out+="RESOURCE_FIELD80="+hex8(dict)+"\n";
-                    dump("RESOURCE_FIELD80",dict,0x180);
+                U magic=0,size=0;
+                out+="RESOURCE_DATA="+hex8(data)+"\n";
+                if(!smokeRead(data,magic)||magic!=0x58464743||
+                   !smokeRead(data+12,size)||size<0x100||size>0x100000){
+                    out+="RESOURCE_HEADER_INVALID\n";continue;
+                }
+                dump("RESOURCE_DATA",data,0x100);
+                if(smokeRead(data+0x80,dict)){
+                    uint64_t target=uint64_t(data)+0x80+dict;
+                    out+="RESOURCE_FIELD80_REL="+hex8(dict)+"\n";
+                    U tag=0,bytes=0,count=0;
+                    if(dict&&target+12<=uint64_t(data)+size&&
+                       smokeRead(U(target),tag)&&tag==0x54434944&&
+                       smokeRead(U(target)+4,bytes)&&smokeRead(U(target)+8,count)&&
+                       bytes>=12&&target+bytes<=uint64_t(data)+size){
+                        out+="DICT="+hex8(U(target))+" SIZE="+hex8(bytes)+" COUNT="+hex8(count)+"\n";
+                        dump("RESOURCE_DICT",U(target),std::min<U>(bytes&~3u,0x200));
+                        // Export bounded dictionary entries and relative name/data targets.
+                        for(U j=0;j<count&&j<32&&uint64_t(12)+16*(j+2)<=bytes;++j){
+                            U entry=U(target)+12+16*(j+1);
+                            for(U off:{8u,12u}){
+                                U rel=0; if(!smokeRead(entry+off,rel)||!rel)continue;
+                                int64_t dest=int64_t(entry)+off+int32_t(rel);
+                                if(dest>=data&&dest+4<=int64_t(data)+size){
+                                    out+="DICT_REL "+hex8(entry+off)+" -> "+hex8(U(dest))+"\n";
+                                    U n=std::min<U>(off==8?0x40:0x100,U(int64_t(data)+size-dest)&~3u);
+                                    dump(off==8?"DICT_NAME":"DICT_OBJECT",U(dest),n);
+                                }
+                            }
+                        }
+                    }else out+="DICT_NOT_VALIDATED\n";
                 }
             }
         }
@@ -7759,7 +7787,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,15,"Ship Stats JP - test (v0.9.15)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,16,"Ship Stats JP - test (v0.9.16)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -7808,7 +7836,7 @@ int main(void) {
     *shipDiag += new MenuEntry("上画面視点：戦闘カメラ制御をTXT保存（読取のみ）",nullptr,cameraControlExport);
     *shipDiag += new MenuEntry("上画面視点：参照元をTXT保存（読取のみ）",nullptr,cameraOwnerExport);
     *shipDiag += new MenuEntry("視点：全カメラをTXT保存（読取のみ）",nullptr,cameraAllExport);
-    *shipDiag += new MenuEntry("反撃演出：カメラ異常原因をTXT保存（読取のみ）",nullptr,seaCutFaultExport);
+    *shipDiag += new MenuEntry("反撃演出：リソース参照をTXT保存（読取のみ）",nullptr,seaCutFaultExport);
     *shipDiag += new MenuEntry("反撃演出：カメラ切替処理をTXT保存（読取のみ）",nullptr,seaCutDispatchExport);
     *shipDiag += new MenuEntry("海上視点：内部座標・行列調査（読取のみ）",nullptr,seaGraphExport);
     *shipDiag += new MenuEntry("上画面視点：高さ変更を1回試す（実験）",nullptr,upperEyeStart);
