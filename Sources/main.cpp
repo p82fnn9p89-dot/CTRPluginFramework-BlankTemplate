@@ -6336,9 +6336,11 @@ static void cameraCodeExport(MenuEntry*){
 // The native game may immediately overwrite this input; that is a result.
 struct UpperEyeSample {
     U y,matY,sourceY,derived1,derived2;
+    U targetX, targetZ, rotation2;
 };
 struct UpperEyeTrial {
-    bool pending=false,reading=false,childMode=false;
+    bool pending=false,reading=false,childMode=false,managerMode=false;
+    U manager=0,managerTarget=0,initialTarget=0,initialRot=0,initialRot2=0,targetMoved=0;
     U root=0,scene=0,wrapper=0,cam=0,view=0,child=0;
     U playerModel=0,enemyModel=0,playerInstance=0,enemyInstance=0;
     U before=0,changed=0,initialMatrix=0,final=0,result=0;
@@ -6397,21 +6399,45 @@ static bool upperChildRead(UpperEyeTrial &a,bool setup,UpperEyeSample &s){
     }
     return true;
 }
+// v0.9.8: the actual scene+3C controller refers to upper wrapper at +20.
+// Its mode 0 update adds the floats at +60/+64/+68 to the target XYZ.
+static bool upperManagerRead(UpperEyeTrial &a,bool setup,UpperEyeSample &s){
+    if(!upperEyeRead(a,setup,s.y,s.matY))return false;
+    U mgr=0,w[0x74/4]={},target[4]={},mat[13]={},cam[0x44/4]={};
+    if(!ammoRead(a.scene+0x3C,&mgr,4)||!ammoRead(mgr,w,sizeof(w))||
+       w[0]!=0x004308E8||w[0x20/4]!=a.wrapper||
+       (w[0x2C/4]&0xFF)!=0||!ammoRead(w[0x70/4],target,sizeof(target))||
+       target[0]!=0x00433080||
+       !ammoRead(a.view,mat,sizeof(mat))||!ammoRead(a.cam,cam,sizeof(cam)))return false;
+    if(setup){a.manager=mgr;a.managerTarget=w[0x70/4];}
+    else if(a.manager!=mgr||a.managerTarget!=w[0x70/4])return false;
+    s.sourceY=w[0x64/4];s.derived1=cam[0x3C/4];s.derived2=mat[6];
+    s.targetX=cam[0x38/4];s.targetZ=cam[0x40/4];
+    s.rotation2=mat[7];
+    for(U v:{s.sourceY,s.derived1,s.derived2,s.targetX,s.targetZ,s.rotation2})
+        if(!std::isfinite(eyeFloat(v)))return false;
+    return true;
+}
+
 static void upperEyeRun(MenuEntry *e){
     auto &a=eyeTrial;
     if(!a.pending||!a.reading){e->Disable();return;}
     if(Process::IsPaused())return;
     uint64_t now=svcGetSystemTick();
-    if(a.last&&now-a.last<(a.childMode?9000000ULL:26800000ULL))return;
+    if(a.last&&now-a.last<((a.childMode||a.managerMode)?9000000ULL:26800000ULL))return;
     a.last=now;
     UpperEyeSample sample{};
-    const unsigned limit=a.childMode?72:24;
+    const unsigned limit=(a.childMode||a.managerMode)?72:24;
     if(a.samples>=limit){a.reading=false;e->Disable();return;}
-    bool ok=a.childMode?upperChildRead(a,false,sample):upperEyeRead(a,false,sample.y,sample.matY);
+    bool ok=a.managerMode?upperManagerRead(a,false,sample):
+        (a.childMode?upperChildRead(a,false,sample):upperEyeRead(a,false,sample.y,sample.matY));
     if(!ok){a.reading=false;e->Disable();return;}
     a.data[a.samples++]=sample;
-    if((a.childMode?sample.sourceY:sample.y)!=a.changed)++a.overwritten;
-    if(std::fabs(eyeFloat(sample.matY)-eyeFloat(a.initialMatrix))>1.0f)++a.viewMoved;
+    if(((a.childMode||a.managerMode)?sample.sourceY:sample.y)!=a.changed)++a.overwritten;
+    if(a.managerMode&&std::fabs(eyeFloat(sample.derived1)-eyeFloat(a.initialTarget))>0.5f)++a.targetMoved;
+    if(std::fabs(eyeFloat(sample.matY)-eyeFloat(a.initialMatrix))>1.0f||
+       (a.managerMode&&(std::fabs(eyeFloat(sample.derived2)-eyeFloat(a.initialRot))>0.01f||
+        std::fabs(eyeFloat(sample.rotation2)-eyeFloat(a.initialRot2))>0.01f)))++a.viewMoved;
     if(a.samples>=limit){a.reading=false;e->Disable();}
 }
 static void upperEyeStart(MenuEntry*){
@@ -6479,19 +6505,55 @@ static void upperChildStart(MenuEntry*){
     eyeTrial.reading=true;eyeRunner->Enable();
     MessageBox("元座標の試験開始。\nメニューを閉じ、攻撃せず3秒待ち、状態確認・終了を開いてください。")();
 }
+static void upperManagerStart(MenuEntry*){
+    if(eyeTrial.pending){MessageBox("先に上画面視点試験の状態確認・終了を実行してください。")();return;}
+    if(!eyeRunner||!nameDiagnosticReady(false)||!cameraTraceIdle()||cameraTrace.active||
+       !specialCodeGuard()||!Process::IsPaused()){
+        MessageBox("通常の敵船との船バトル中に、自動機能と記録を停止してください。")();return;
+    }
+    const U guards[][2]={{0x004308E8+0x18,0x003BCA14},
+        {0x004308E8+0x0C,0x00169030},{0x00169160,0xE5940020},
+        {0x001691B4,0xED940A19},{0x001691B8,0xEE300A80},
+        {0x001691BC,0xED8D0A02},{0x001691CC,0xEB048D06}};
+    for(const auto &g:guards){U v=0;if(!ship::nativeWord(codeMemory,g[0],v)||v!=g[1]){
+        MessageBox("注視点の固定命令が一致しません。変更なし。")();return;
+    }}
+    UpperEyeTrial a;UpperEyeSample s{};
+    if(!upperManagerRead(a,true,s)||s.sourceY!=0||!memory.writable(a.manager+0x64)){
+        MessageBox("通常視点の制御参照を確認できません。変更なし。")();return;
+    }
+    if(!MessageBox("上画面カメラの注視点の高さ補正を一度だけ+4にします。\nセーブせず、メニューを閉じて3秒待ち、状態確認・終了を開いてください。\n試しますか？",DialogType::DialogYesNo)())return;
+    UpperEyeSample live{};
+    if(!Process::IsPaused()||!cameraTraceIdle()||!upperManagerRead(a,false,live)||
+       live.sourceY!=s.sourceY||live.derived1!=s.derived1||live.derived2!=s.derived2){
+        MessageBox("試験前の状態が変化しました。変更なし。")();return;
+    }
+    a.managerMode=true;a.before=live.sourceY;a.changed=eyeBits(4.0f);
+    a.initialEye=live.y;a.initialMatrix=live.matY;a.initialTarget=live.derived1;
+    a.initialRot=live.derived2;a.initialRot2=live.rotation2;
+    a.pending=true;eyeTrial=a;
+    U check=0;
+    if(!memory.write(a.manager+0x64,a.changed)||!memory.read(a.manager+0x64,check)||check!=a.changed){
+        MessageBox("書き込み確認失敗。状態確認・終了を開き、セーブせず再起動してください。")();return;
+    }
+    eyeTrial.reading=true;eyeRunner->Enable();
+    MessageBox("注視点補正の試験開始。\nメニューを閉じ、攻撃せず3秒待って状態確認・終了を開いてください。")();
+}
+
 static void upperEyeReport(MenuEntry*){
     auto &a=eyeTrial;
     if(!a.pending){MessageBox("上画面視点試験は未開始です。")();return;}
     if(!Process::IsPaused()){MessageBox("メニューを開いた停止中に実行してください。")();return;}
     a.reading=false;if(eyeRunner)eyeRunner->Disable();
     UpperEyeSample sample{};
-    bool ok=a.childMode?upperChildRead(a,false,sample):upperEyeRead(a,false,sample.y,sample.matY);
+    bool ok=a.managerMode?upperManagerRead(a,false,sample):
+        (a.childMode?upperChildRead(a,false,sample):upperEyeRead(a,false,sample.y,sample.matY));
     if(ok){
-        a.final=a.childMode?sample.sourceY:sample.y;
+        a.final=(a.childMode||a.managerMode)?sample.sourceY:sample.y;
         a.finalEye=sample.y;a.finalMatrix=sample.matY;
         a.finalDerived1=sample.derived1;a.finalDerived2=sample.derived2;
         if(a.final==a.changed){
-            U check=0,address=a.childMode?a.child+0x68:a.cam+0x30;
+            U check=0,address=a.managerMode?a.manager+0x64:(a.childMode?a.child+0x68:a.cam+0x30);
             a.result=(memory.write(address,a.before)&&memory.read(address,check)&&
                 check==a.before)?3:5;
         }else a.result=4; // the native game already replaced the test value
@@ -6499,35 +6561,46 @@ static void upperEyeReport(MenuEntry*){
     a.pending=false;
     std::string filename,path;
     for(unsigned i=0;i<100;++i){
-        char n[48];std::snprintf(n,sizeof(n),a.childMode?"ship_camera_source_%02u.txt":"ship_camera_height_%02u.txt",i);
+        char n[48];std::snprintf(n,sizeof(n),a.managerMode?"ship_camera_offset_%02u.txt":(a.childMode?"ship_camera_source_%02u.txt":"ship_camera_height_%02u.txt"),i);
         filename=n;path="/luma/plugins/000400000005C300/"+filename;
         int e=File::Exists(path);if(e==0)break;
         if(e!=1){path.clear();break;}path.clear();
     }
-    std::string out=a.childMode?"Slime MoriMori 3 JP v0.9.5 - single-word source transform Y test\n":"Slime MoriMori 3 JP v0.9.1 - single-word eye Y test\n";
+    std::string out=a.managerMode?"Slime MoriMori 3 JP v0.9.8 - target offset Y test\n":
+       (a.childMode?"Slime MoriMori 3 JP v0.9.5 - single-word source transform Y test\n":"Slime MoriMori 3 JP v0.9.1 - single-word eye Y test\n");
     out+="CAM="+hex8(a.cam)+" BEFORE="+hex8(a.before)+" APPLIED="+hex8(a.changed)+
         " MATRIX_INITIAL="+hex8(a.initialMatrix)+" FINAL="+hex8(a.final)+" RESULT="+std::to_string(a.result)+
         " SAMPLES="+std::to_string(a.samples)+" OVERWRITTEN="+std::to_string(a.overwritten)+
         " VIEW_MOVED="+std::to_string(a.viewMoved)+"\n";
+    if(a.managerMode)out+="MANAGER="+hex8(a.manager)+" OWNER_TARGET="+hex8(a.managerTarget)+
+        " INITIAL_TARGET_Y="+hex8(a.initialTarget)+" FINAL_TARGET_Y="+hex8(a.finalDerived1)+
+        " INITIAL_ROT="+hex8(a.initialRot)+","+hex8(a.initialRot2)+
+        " TARGET_MOVED="+std::to_string(a.targetMoved)+"\n";
     if(a.childMode)out+="CHILD="+hex8(a.child)+" INITIAL_EYE="+hex8(a.initialEye)+
         " FINAL_EYE="+hex8(a.finalEye)+" FINAL_MATRIX="+hex8(a.finalMatrix)+
         " FINAL_DERIVED1="+hex8(a.finalDerived1)+" FINAL_DERIVED2="+hex8(a.finalDerived2)+"\n";
     for(unsigned i=0;i<a.samples;++i){
         const auto &v=a.data[i];
         out+="SAMPLE "+std::to_string(i)+" Y="+hex8(v.y)+" MATRIX_Y="+hex8(v.matY);
+        if(a.managerMode)out+=" OFFSET="+hex8(v.sourceY)+" TARGET="+hex8(v.targetX)+","+hex8(v.derived1)+","+hex8(v.targetZ)+
+            " ROT="+hex8(v.derived2)+","+hex8(v.rotation2);
         if(a.childMode)out+=" SOURCE="+hex8(v.sourceY)+" DERIVED1="+hex8(v.derived1)+" DERIVED2="+hex8(v.derived2);
         out+="\n";
     }
     // Capture the known scene constructor and nearby routines once, for
     // further native setter identification if the test value is overwritten.
     unsigned unread=0;
-    specialCodeWindow(out,0x00169B00,0xC00,unread);
+    if(a.managerMode){
+        specialCodeWindow(out,0x001690FC,0x300,unread);
+        specialCodeWindow(out,0x0028C500,0x300,unread);
+    }else specialCodeWindow(out,0x00169B00,0xC00,unread);
     out+="UNREAD="+std::to_string(unread)+"\n";
     bool saved=!path.empty()&&tableSave(path,out);
     MessageBox("上画面視点の試験：状態 "+std::to_string(a.result)+
        "\n記録数："+std::to_string(a.samples)+
        "\nゲーム側の再設定："+std::to_string(a.overwritten)+
-       "\n行列の高さ変化："+std::to_string(a.viewMoved)+
+       "\n行列の変化："+std::to_string(a.viewMoved)+
+       (a.managerMode?"\n注視点の変化："+std::to_string(a.targetMoved):"")+
        "\n状態3=復元済 / 4=再設定済 / 5=要再起動"+
        (saved?"\nTXT保存："+filename:"\nTXT保存失敗")+
        "\nセーブせず再起動してください。")();
@@ -7083,7 +7156,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,7,"Ship Stats JP - test (v0.9.7)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,8,"Ship Stats JP - test (v0.9.8)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -7133,6 +7206,7 @@ int main(void) {
     *shipDiag += new MenuEntry("上画面視点：参照元をTXT保存（読取のみ）",nullptr,cameraOwnerExport);
     *shipDiag += new MenuEntry("上画面視点：高さ変更を1回試す（実験）",nullptr,upperEyeStart);
     *shipDiag += new MenuEntry("上画面視点：元座標の高さ変更（実験）",nullptr,upperChildStart);
+    *shipDiag += new MenuEntry("上画面視点：注視点補正を1回試す（実験）",nullptr,upperManagerStart);
     *shipDiag += new MenuEntry("上画面視点：状態確認・終了",nullptr,upperEyeReport);
     eyeRunner=new MenuEntry("上画面視点記録処理（操作不要）",upperEyeRun);
     *shipDiag += eyeRunner;
