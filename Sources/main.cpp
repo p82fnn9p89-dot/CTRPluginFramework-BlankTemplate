@@ -6133,204 +6133,144 @@ static void cameraTraceSave(MenuEntry*){
        "\n記録数："+std::to_string(t.frames.size()))();
 }
 
-// v0.8.9: one paused, bounded discovery of copies and inferred camera eye of the registered
-// view matrix. The visibility object itself is NOT a camera controller.
-// No writes, hooks, native calls or per-frame memory scans.
-static bool cameraMatrixRead(U a,void *dst,U size){
-    if(!Process::IsPaused()||!dst||!size||(a&3))return false;
-    const uint64_t end=uint64_t(a)+size;
-    if(!((a>=0x08100000&&end<=0x08800000)||
-         (a>=0x004B8000&&end<=0x00510000)))return false;
-    MemInfo mi;PageInfo pi;
-    if(R_FAILED(svcQueryMemory(&mi,&pi,a))||
-       !(static_cast<U>(mi.perm)&MEMPERM_READ)||a<mi.base_addr||
-       end>uint64_t(mi.base_addr)+mi.size)return false;
-    std::memcpy(dst,reinterpret_cast<const void*>(uintptr_t(a)),size);
-    return true;
-}
-static bool cameraMatrixEqual(U a,U b){
-    return a==b||((a&0x7FFFFFFFu)==0&&(b&0x7FFFFFFFu)==0);
-}
+// v0.9.0: follow the observed battle-scene camera wrappers.
+// Only one paused snapshot and bounded native-method reference export.
+// No writes or native calls.
 static void cameraCodeExport(MenuEntry*){
     if(!nameDiagnosticReady(false)||!cameraTraceIdle()||cameraTrace.active||
        !specialCodeGuard()||!specialBattlePair()||!Process::IsPaused()){
         MessageBox("船バトル中に自動機能・記録を停止して実行してください。")();return;
     }
-    const U checks[][2]={{0x0027510C,0xE4040060},{0x002753C4,0xEBFF2929},
-        {0x0027544C,0xE5901000},{0x0042D048,0x001F31D8},{0x0042FD14,0x0021EB24}};
+    U root=0,rb[0xC4/4]={},view[13]={},scene[0x40/4]={};
+    if(!reflectReadGlobal(0x004D5BFC,root)||!ammoRead(root,rb,sizeof(rb))||
+       rb[0]!=0x0042D048||!ammoRead(rb[0x60/4],view,sizeof(view))||
+       view[0]!=0x0042FD14||!ammoRead(rb[0x2C/4],scene,sizeof(scene))||scene[0]!=root){
+        MessageBox("戦闘シーンを確認できません。")();return;
+    }
+    const U checks[][2]={{0x00450030,0x0034031C},{0x00450044,0x003404D0},
+        {0x0042D93C,0x001FDF5C},{0x0042D94C,0x001FE390}};
     for(const auto &c:checks){U w=0;if(!ship::nativeWord(codeMemory,c[0],w)||w!=c[1]){
         MessageBox("確認済み命令と不一致。診断中止。")();return;
     }}
-    U root=0,cls=0,pc=0,ec=0,view=0,manager=0,registered=0;
-    U raw[13]={};
-    if(!reflectReadGlobal(0x004D5BFC,root)||!smokeRead(root,cls)||cls!=0x0042D048||
-       !memory.read(ship::SHIP_PLAYER,pc)||!memory.read(ship::SHIP_ENEMY,ec)||
-       !smokeRead(root+0x60,view)||!ammoRead(view,raw,sizeof(raw))||raw[0]!=0x0042FD14||
-       !reflectReadGlobal(0x004D5C44,manager)||!ammoRead(manager+0x30,&registered,4)||
-       registered!=view){
-        MessageBox("登録済み視点行列を確認できません。")();return;
-    }
-    U *seed=raw+1;
-    unsigned distinct=0;
-    for(unsigned i=0;i<12;++i){
-        float f=0;std::memcpy(&f,&seed[i],4);
-        if(!std::isfinite(f)){
-            MessageBox("視点行列が不正です。")();return;
+    float m[12]={},eye[3]={};
+    std::memcpy(m,view+1,sizeof(m));
+    for(unsigned j=0;j<3;++j)for(unsigned i=0;i<3;++i)
+        eye[j]-=m[i*4+j]*m[i*4+3];
+    U wrapper[2]={scene[0x2C/4],scene[0x34/4]},cam[2]={};
+    U cb[2][0x70/4]={};
+    bool matched[2]={};
+    for(unsigned i=0;i<2;++i){
+        U w[2]={};
+        if(!ammoRead(wrapper[i],w,sizeof(w))||w[0]!=0x0042D938||
+           !ammoRead(w[1],cb[i],sizeof(cb[i]))||cb[i][0]!=0x00450030){
+            MessageBox("視点の参照経路を確認できません。")();return;
         }
-        if(std::fabs(f)>0.0001f&&std::fabs(f-1.0f)>0.0001f)++distinct;
+        cam[i]=w[1];matched[i]=true;
+        for(unsigned j=0;j<3;++j){
+            float f=0;std::memcpy(&f,&cb[i][0x2C/4+j],4);
+            if(!std::isfinite(f)||!std::isfinite(eye[j])||std::fabs(f-eye[j])>0.003f)
+                matched[i]=false;
+        }
     }
-    if(distinct<4){MessageBox("視点行列の特徴が不足しています。")();return;}
-    if(!MessageBox("戦闘中の視点座標と行列を1回だけ検索します。\n読み取りのみ・数秒かかる場合があります。\n実行しますか？",DialogType::DialogYesNo)())return;
-    if(!Process::IsPaused()||!specialBattlePair()||!cameraTraceIdle()){
-        MessageBox("戦闘状態が変わりました。")();return;
+    if(!matched[0]&&!matched[1]){
+        MessageBox("参照先の座標が一致しません。")();return;
     }
-    U fresh[13]={};
-    if(!ammoRead(view,fresh,sizeof(fresh))||std::memcmp(fresh,raw,sizeof(raw))){
-        MessageBox("行列が変化しました。再実行してください。")();return;
-    }
-    std::string path,filename;
+    std::string filename,path;
     for(unsigned i=0;i<100;++i){
-        char n[48];std::snprintf(n,sizeof(n),"ship_camera_eye_%02u.txt",i);
+        char n[48];std::snprintf(n,sizeof(n),"ship_camera_native_%02u.txt",i);
         filename=n;path="/luma/plugins/000400000005C300/"+filename;
         int e=File::Exists(path);if(e==0)break;
         if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}
         path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.8.9 - paused camera eye and matrix copies, read only\n";
-    out+="ROOT="+hex8(root)+" PLAYER_CLASS="+hex8(pc)+" ENEMY_CLASS="+hex8(ec)+
-         "\nMANAGER="+hex8(manager)+" VIEW="+hex8(view)+" REGISTERED="+hex8(registered)+"\nSEED";
-    for(unsigned i=0;i<12;++i)out+=" "+hex8(seed[i]);
+    std::string out="Slime MoriMori 3 JP v0.9.0 - battle camera owner, read only\n";
+    out+="ROOT="+hex8(root)+" SCENE="+hex8(rb[0x2C/4])+" VIEW="+hex8(rb[0x60/4])+"\n";
+    out+="EYE";
+    for(float f:eye){U w=0;std::memcpy(&w,&f,4);out+=" "+hex8(w);}
     out+="\n";
-    U trans[12]={};
-    for(unsigned r=0;r<3;++r)for(unsigned c=0;c<4;++c)trans[c*3+r]=seed[r*4+c];
-    // For an orthonormal world-to-view rotation, eye = -R^T*t.
-    // Check orthonormality rather than assuming every 3x4 transform is a view.
-    float mat[12]={},eye[3]={};
-    std::memcpy(mat,seed,sizeof(mat));
-    for(unsigned i=0;i<3;++i)for(unsigned j=0;j<3;++j){
-        float dot=0;
-        for(unsigned k=0;k<3;++k)dot+=mat[i*4+k]*mat[j*4+k];
-        if(std::fabs(dot-(i==j?1.0f:0.0f))>0.002f){
-            MessageBox("視点行列の回転成分を確認できません。")();return;
+    unsigned unread=0;
+    std::vector<U> tables,methods,ram;
+    auto addRam=[&](U a,U len){
+        if(!a||std::find(ram.begin(),ram.end(),a)!=ram.end()||len>0x180)return;
+        U tmp[0x180/4]={};
+        if(!ammoRead(a,tmp,len)){++unread;return;}
+        ram.push_back(a);
+        out+="RAM BASE="+hex8(a)+" SIZE="+hex8(len)+"\n";
+        for(U j=0;j<len/4;++j){
+            if(j%4==0)out+=hex8(a+j*4)+":";
+            out+=" "+hex8(tmp[j]);
+            if(j%4==3||j+1==len/4)out+="\n";
         }
-    }
-    float invf[12]={};
-    for(unsigned i=0;i<3;++i){
-        for(unsigned j=0;j<3;++j){
-            invf[i*4+j]=mat[j*4+i];
-            eye[i]-=mat[j*4+i]*mat[j*4+3];
-        }
-        invf[i*4+3]=eye[i];
-    }
-    U inv[12]={},eyeBits[3]={};
-    std::memcpy(inv,invf,sizeof(inv));std::memcpy(eyeBits,eye,sizeof(eyeBits));
-    out+="EYE_BITS";
-    for(U w:eyeBits)out+=" "+hex8(w);
-    out+="\n";
-    struct Match{U a;unsigned kind;};
-    std::vector<Match> matches,eyes;
-    unsigned direct=0,transpose=0,inverse=0,eyeCount=0,unread=0,copyCount=0;
-    U bytes=0;
-    const U ranges[][2]={{0x08100000,0x08800000},{0x004B8000,0x00510000}};
-    // Copy up to 4 KiB + 44 bytes of overlap, no reading outside a mapped region.
-    // Candidate starts belong to the primary chunk only.
-    U block[1024+11]={};
-    for(const auto &range:ranges){
-        U a=range[0];
-        while(a<range[1]){
-            if(!Process::IsPaused()){MessageBox("一時停止が解除されました。中止。")();return;}
-            MemInfo mi;PageInfo pi;
-            if(R_FAILED(svcQueryMemory(&mi,&pi,a))||a<mi.base_addr||
-               uint64_t(mi.base_addr)+mi.size<=a){++unread;a+=0x1000;continue;}
-            U end=static_cast<U>(std::min<uint64_t>(range[1],uint64_t(mi.base_addr)+mi.size));
-            if(!(static_cast<U>(mi.perm)&MEMPERM_READ)){a=end;continue;}
-            while(a<end){
-                const U step=std::min<U>(0x1000,end-a);
-                const U size=std::min<U>(step+44,end-a);
-                if(cameraMatrixRead(a,block,size)){
-                    bytes+=step;
-                    for(U off=0;off<step&&off+48<=size;off+=4){
-                        const U *v=block+off/4;
-                        // The two derived shapes are hypotheses, not
-                        // verified writable game fields.
-                        for(unsigned kind=0;kind<3;++kind){
-                            const U *pat=kind==1?trans:(kind==2?inv:seed);
-                            const unsigned key=kind==1?9:3;
-                            if(!cameraMatrixEqual(v[key],pat[key])){
-                                if(kind!=2)continue;
-                                float x=0;std::memcpy(&x,v+key,4);
-                                if(!std::isfinite(x)||std::fabs(x-invf[key])>0.002f)continue;
-                            }
-                            bool equal=true;
-                            for(unsigned j=0;j<12;++j){
-                                if(cameraMatrixEqual(v[j],pat[j]))continue;
-                                if(kind!=2){equal=false;break;}
-                                float x=0;std::memcpy(&x,v+j,4);
-                                if(!std::isfinite(x)||std::fabs(x-invf[j])>0.002f){equal=false;break;}
-                            }
-                            if(!equal)continue;
-                            if(kind==0)++direct;else if(kind==1)++transpose;else ++inverse;
-                            // v088 showed many identical render copies with
-                            // a repeated marker and identity model matrix.
-                            U tag[13]={};
-                            bool repeat=kind==0&&a+off>=range[0]+0x34&&
-                                cameraMatrixRead(a+off-0x34,tag,sizeof(tag))&&
-                                tag[0]==0x00001A37&&tag[1]==0x3F800000&&
-                                tag[6]==0x3F800000&&tag[11]==0x3F800000;
-                            if(repeat)++copyCount;
-                            if(direct+transpose+inverse<=256)out+="MATRIX "+hex8(a+off)+" K="+std::to_string(kind)+
-                                 (repeat?" RENDER_PATTERN":"")+
-                                 (a+off==view+4?" REGISTERED":"")+"\n";
-                            if(!repeat&&matches.size()<48)matches.push_back({a+off,kind});
-                        }
-                        // Search for the derived eye position as an adjacent
-                        // XYZ float vector with a small rounding tolerance.
-                        float x=0;std::memcpy(&x,v,4);
-                        if(std::isfinite(x)&&std::fabs(x-eye[0])<=0.002f){
-                            float y=0,z=0;std::memcpy(&y,v+1,4);std::memcpy(&z,v+2,4);
-                            if(std::isfinite(y)&&std::isfinite(z)&&
-                               std::fabs(y-eye[1])<=0.002f&&std::fabs(z-eye[2])<=0.002f){
-                                ++eyeCount;
-                                if(eyes.size()<64)eyes.push_back({a+off,3});
-                            }
-                        }
-                    }
-                }else ++unread;
-                a+=step;
-            }
-        }
-    }
-    // Record the immediate surroundings of the non-repetitive
-    // matrix matches and the inferred eye locations only.
-    matches.insert(matches.end(),eyes.begin(),eyes.end());
-    for(const auto &m:matches){
-        out+="MATCH "+hex8(m.a)+" K="+std::to_string(m.kind)+
-             (m.a==view+4?" REGISTERED":"")+"\n";
-        U b[0x100/4]={};
-        const U pos=m.a-0x60;
-        if(cameraMatrixRead(pos,b,sizeof(b))){
-            out+="RAM BASE="+hex8(pos)+" SIZE="+hex8(sizeof(b))+"\n";
-            for(unsigned i=0;i<sizeof(b)/4;++i){
-                if(i%4==0)out+=hex8(pos+i*4)+":";
-                out+=" "+hex8(b[i]);
-                if(i%4==3)out+="\n";
-            }
-        }else ++unread;
         out+="\n";
+        U cls=tmp[0];
+        if(cls>=0x00410000&&cls<0x004B7300&&!(cls&3)&&
+           std::find(tables.begin(),tables.end(),cls)==tables.end())tables.push_back(cls);
+    };
+    addRam(root,0xC4);addRam(rb[0x2C/4],0x80);addRam(rb[0x60/4],0xFC);
+    for(unsigned i=0;i<2;++i){
+        out+="CAMERA "+std::to_string(i)+" WRAPPER="+hex8(wrapper[i])+
+             " OBJECT="+hex8(cam[i])+" EYE_MATCH="+std::to_string(matched[i])+"\n";
+        addRam(wrapper[i],8);addRam(cam[i],0x70);
+        for(U off:{0xCu,0x10u})addRam(cb[i][off/4],0x150);
     }
-    unsigned codeUnread=0;
-    const U windows[][2]={{0x00341314,0x240},{0x00342360,0x150},
-        {0x003422D8,0x88},{0x00342848,0x180},{0x0033D410,0x180}};
-    for(const auto &w:windows)specialCodeWindow(out,w[0],w[1],codeUnread);
-    out+="DIRECT="+std::to_string(direct)+" TRANSPOSE="+std::to_string(transpose)+
-         " INVERSE="+std::to_string(inverse)+" RENDER_PATTERN="+std::to_string(copyCount)+
-         " EYE="+std::to_string(eyeCount)+" EYE_SAVED="+std::to_string(eyes.size())+
-         " CONTEXTS="+std::to_string(matches.size())+" BYTES="+std::to_string(bytes)+
-         " UNREAD="+std::to_string(unread)+" CODE_UNREAD="+std::to_string(codeUnread)+"\n";
+    // Explicit tables, including null first entries, not recursive expansion.
+    for(U t:{0x0042D938u,0x00450030u,0x0044E79Cu})
+        if(std::find(tables.begin(),tables.end(),t)==tables.end())tables.push_back(t);
+    const U windows[][2]={{0x00340000,0x680},{0x001FDE80,0x680}};
+    for(const auto &w:windows)specialCodeWindow(out,w[0],w[1],unread);
+    for(U t:tables){
+        specialCodeWindow(out,t,0x80,unread);
+        for(U off=0;off<0x50&&methods.size()<48;off+=4){
+            U p=0;
+            if(!ship::nativeWord(codeMemory,t+off,p)||p<0x00100000||
+               p>0x003F6E00||(p&3)||std::find(methods.begin(),methods.end(),p)!=methods.end())continue;
+            methods.push_back(p);
+            out+="METHOD "+hex8(t+off)+" -> "+hex8(p)+"\n";
+            specialCodeWindow(out,p,0x180,unread);
+        }
+    }
+    // Locate direct callers of the camera/wrapper's observed methods, plus
+    // PC-relative references to their class tables. Scan only once, paused.
+    const U call[]={0x0034031C,0x003404D0,0x003404B8,0x00340420,
+        0x0034054C,0x001FDF5C,0x001FE390,0x001FE128,0x001FE1E0};
+    const U lit[]={0x00450030,0x0042D938,0x0044E79C};
+    unsigned refs=0,kept=0,missing=0;
+    std::vector<U> spots;
+    alignas(4) uint8_t pageData[4096];
+    for(U page=0x00100000;page<0x003F7000;page+=4096){
+        if(!Process::IsPaused()){MessageBox("一時停止解除。診断中止。")();return;}
+        bool exec=false;
+        if(!codeMemory.page(page,pageData,exec)){++missing;continue;}
+        for(U i=0;i<4096;i+=4){
+            U a=page+i,w=0,target=0;std::memcpy(&w,pageData+i,4);
+            if((w>>28)==15)continue;
+            if((w&0x0E000000)==0x0A000000){
+                int64_t off=w&0xFFFFFF;if(off&0x800000)off-=0x1000000;
+                int64_t dest=int64_t(a)+8+off*4;
+                for(U c:call)if(dest==c){target=c;break;}
+            }else if((w&0x0F7F0000)==0x051F0000){
+                int64_t p=int64_t(a)+8+((w&0x00800000)?1:-1)*int64_t(w&0xFFF);
+                if(p>=page&&p<=int64_t(page)+4092&&!(p&3)){
+                    U v=0;std::memcpy(&v,pageData+(p-page),4);
+                    for(U t:lit)if(v==t){target=t;break;}
+                }
+            }
+            if(!target)continue;
+            ++refs;if(kept>=128)continue;++kept;
+            out+="XREF "+hex8(a)+" -> "+hex8(target)+"\n";
+            U base=(a&~U(0x3F));if(base>=0x00100080)base-=0x80;
+            if(base>0x003F6E80)base=0x003F6E80;
+            if(std::find(spots.begin(),spots.end(),base)==spots.end())spots.push_back(base);
+        }
+    }
+    for(U a:spots)specialCodeWindow(out,a,0x180,unread);
+    out+="MATCHED="+std::to_string(matched[0])+","+std::to_string(matched[1])+
+         " REFS="+std::to_string(refs)+" KEPT="+std::to_string(kept)+
+         " PAGE_MISSING="+std::to_string(missing)+" UNREAD="+std::to_string(unread)+"\n";
     if(!tableSave(path,out)){MessageBox("TXT保存失敗。")();return;}
-    MessageBox("TXT保存成功\n"+filename+"\n視点座標候補："+std::to_string(eyeCount)+
-        "\n行列一致："+std::to_string(direct)+"\n読み取りのみ")();
+    MessageBox("TXT保存成功\n"+filename+"\n座標一致："+std::to_string(matched[0])+","+
+               std::to_string(matched[1])+"\n読み取りのみ")();
 }
 
 static std::string hex16(uint16_t v) {
@@ -6447,7 +6387,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,8,9,"Ship Stats JP - test (v0.8.9)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,0,"Ship Stats JP - test (v0.9.0)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -6490,7 +6430,7 @@ int main(void) {
     *shipDiag += new MenuEntry("敵側の反撃：カメラ記録開始（読取のみ）",nullptr,cameraTraceStart);
     *shipDiag += new MenuEntry("通常戦闘：会心時のカメラ記録開始（読取のみ）",nullptr,cameraBaselineStart);
     *shipDiag += new MenuEntry("カメラ記録終了・TXT保存",nullptr,cameraTraceSave);
-    *shipDiag += new MenuEntry("反撃演出：カメラ座標候補をTXT保存（読取のみ）",nullptr,cameraCodeExport);
+    *shipDiag += new MenuEntry("反撃演出：カメラ本体と制御処理をTXT保存（読取のみ）",nullptr,cameraCodeExport);
     cameraTraceRunner=new MenuEntry("カメラ記録処理（操作不要）",cameraTraceRun);
     *shipDiag += cameraTraceRunner;
     *shipDiag += new MenuEntry("自動装填：弾の状態をTXT保存（読取のみ）",nullptr,ammoSnapshot);
