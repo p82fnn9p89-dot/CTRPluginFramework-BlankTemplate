@@ -7235,6 +7235,169 @@ static void cameraAllExport(MenuEntry*) {
                "\n読み取りのみ")();
 }
 
+// v0.9.11: inspect the candidate's child transforms and the owners of all
+// view matrices, including embedded matrices with no direct pointer reference.
+// One paused export; no writes, native calls, or per-frame scan.
+static void seaGraphExport(MenuEntry*) {
+    if(!nameDiagnosticReady(false)||!cameraTraceIdle()||cameraTrace.active||
+       eyeTrial.pending||!specialCodeGuard()||!Process::IsPaused()){
+        MessageBox("船バトル中に自動機能・試験・記録を停止してください。")();return;
+    }
+    UpperEyeTrial a;UpperEyeSample sample{};
+    if(!seaEyeRead(a,true,sample)){
+        MessageBox("通常の敵船との戦闘で実行してください。")();return;
+    }
+    if(!MessageBox("海上視点の内部座標・行列の所有元を調べます。\n一時停止中の読み取りのみです。実行しますか？",DialogType::DialogYesNo)())return;
+    if(!Process::IsPaused()||!cameraTraceIdle()||!seaEyeRead(a,false,sample))return;
+    std::string path,filename;
+    for(unsigned i=0;i<100;++i){
+        char n[48];std::snprintf(n,sizeof(n),"ship_camera_graph_%02u.txt",i);
+        filename=n;path="/luma/plugins/000400000005C300/"+filename;
+        int e=File::Exists(path);if(e==0)break;
+        if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}
+        path.clear();
+    }
+    if(path.empty()){MessageBox("出力先が満杯です。")();return;}
+    std::string out="Slime MoriMori 3 JP v0.9.11 - view matrix allocation and camera child graph, read only\n";
+    out+="SEA_OWNER="+hex8(a.seaOwner)+" SEA_CAM="+hex8(a.seaCam)+" SEA_CHILD="+hex8(a.seaChild)+
+         " SECOND="+hex8(a.seaOther)+" LOWER_CAM="+hex8(a.cam)+" LOWER_VIEW="+hex8(a.view)+"\n";
+    std::vector<U> dumped,classes,refs,matrices;
+    unsigned unread=0,pages=0,missing=0;
+    auto add=[&](std::vector<U> &list,U p){if(std::find(list.begin(),list.end(),p)==list.end())list.push_back(p);};
+    auto inRam=[](U p){return p>=0x08100000&&p<0x08800000&&!(p&3);};
+    auto window=[&](const std::string &label,U p,U n){
+        if(!inRam(p)||!n||n>0x300||dumped.size()>=180||
+           std::find(dumped.begin(),dumped.end(),p)!=dumped.end())return;
+        U b[0x300/4]={};if(!ammoRead(p,b,n))return;
+        dumped.push_back(p);
+        out+="\nRAM "+label+" BASE="+hex8(p)+" SIZE="+hex8(n)+"\n";
+        for(U i=0;i<n;i+=4){
+            if(!(i&15))out+=hex8(p+i)+":";
+            out+=" "+hex8(b[i/4]);
+            if((i&15)==12||i+4==n)out+="\n";
+        }
+        U vt=b[0];
+        if(vt>=0x00410000&&vt<=0x004B72C0&&!(vt&3))add(classes,vt);
+    };
+    // Allocation headers can have flag bits in their high halfword.
+    // Verify the next-header address exactly; report as a candidate only.
+    auto ownerOf=[&](U p,U &size)->U{
+        size=0;if(!inRam(p))return 0;
+        U start=(p&~U(0xFFF));
+        if(start>=0x08103000)start-=0x3000;else start=0x08100000;
+        U end=(p&~U(0xFFF))+0x1000;
+        std::vector<U> w((end-start)/4,0);
+        if(!ammoRead(start,w.data(),end-start))return 0;
+        for(int i=int((p-start)/4)-4;i>=0;--i) {
+            if((w[i]&0xFFFF)!=0x5544)continue;
+            U n=w[i+1],base=start+U(i+4)*4;
+            if(n<4||n>0x20000||(n&3)||uint64_t(base)+n<=p||
+               w[i+3]!=base+n)continue;
+            U nh[4]={};if(!ammoRead(w[i+3],nh,16)||
+               (nh[0]&0xFFFF)!=0x5544||nh[2]!=base-16)continue;
+            size=n;return base;
+        }
+        return 0;
+    };
+    auto describe=[&](const std::string &label,U p,U n){
+        if(!inRam(p)||refs.size()>=64)return;
+        add(refs,p);window(label,p,n);
+        U size=0,owner=ownerOf(p,size);
+        out+="OWNER_OF="+hex8(p)+" BASE="+hex8(owner)+" SIZE="+hex8(size)+
+             " OFFSET="+hex8(owner?p-owner:0)+"\n";
+        if(owner){add(refs,owner);window("ALLOCATION",owner,std::min(size,U(0x300)));}
+        if(p>=0x08100080)window("BEFORE",p-0x80,0x80);
+    };
+    describe("SEA_GLOBAL",a.seaOwner,0x28);
+    for(U cam:{a.seaCam,a.seaOther,a.cam}){
+        describe("CAMERA",cam,0x70);
+        U c[0x70/4]={};if(!ammoRead(cam,c,sizeof(c)))continue;
+        for(unsigned j=3;j<=7;++j){
+            if(!inRam(c[j]))continue;
+            out+="CAM_LINK="+hex8(cam)+" OFFSET="+hex8(j*4)+" PTR="+hex8(c[j])+"\n";
+            describe("CAM_CHILD",c[j],0x200);
+        }
+    }
+    alignas(4) U buf[1024]={};
+    for(U page=0x08100000;page<0x08800000;page+=0x1000){
+        if(!Process::IsPaused())return;
+        if(!ammoRead(page,buf,sizeof(buf))){++missing;continue;}++pages;
+        for(unsigned i=0;i<1024&&matrices.size()<24;++i)
+            if(buf[i]==0x0042FD14)matrices.push_back(page+i*4);
+    }
+    for(U p:matrices){
+        describe("VIEW_MATRIX",p,0x100);
+        U m[13]={};if(!ammoRead(p,m,sizeof(m)))continue;
+        float eye[3]={};for(unsigned j=0;j<3;j++)for(unsigned i=0;i<3;i++)
+            eye[j]-=eyeFloat(m[1+i*4+j])*eyeFloat(m[1+i*4+3]);
+        out+="MATRIX_EYE="+hex8(p)+" "+hex8(eyeBits(eye[0]))+","+hex8(eyeBits(eye[1]))+","+hex8(eyeBits(eye[2]))+"\n";
+    }
+    std::sort(refs.begin(),refs.end());
+    std::vector<unsigned> hits(refs.size(),0);
+    unsigned kept=0;
+    for(U page=0x08100000;page<0x08800000;page+=0x1000){
+        if(!Process::IsPaused())return;
+        if(!ammoRead(page,buf,sizeof(buf)))continue;
+        for(unsigned i=0;i<1024;++i){
+            U v=buf[i];if(!inRam(v))continue;
+            auto it=std::lower_bound(refs.begin(),refs.end(),v);
+            if(it==refs.end()||*it!=v)continue;
+            unsigned j=unsigned(it-refs.begin());++hits[j];
+            if(hits[j]>12||kept>=160)continue;++kept;
+            U addr=page+i*4,size=0,owner=ownerOf(addr,size);
+            out+="REF TARGET="+hex8(v)+" AT="+hex8(addr)+" OWNER="+hex8(owner)+" SIZE="+hex8(size)+"\n";
+            if(owner)window("REF_OWNER",owner,std::min(size,U(0x200)));
+            if(!owner||addr-owner>=0x200)window("REF_CONTEXT",addr-0x20,0x60);
+        }
+    }
+    for(unsigned j=0;j<refs.size();++j)
+        out+="REF_COUNT="+hex8(refs[j])+" COUNT="+std::to_string(hits[j])+"\n";
+    // Fixed global pointer literal references locate the native controller.
+    unsigned xrefs=0,codePages=0;
+    std::vector<U> contexts,methods;
+    const U cb=0x00100000,ce=0x003F7000;
+    alignas(4) uint8_t raw[4096];
+    for(U page=cb;page<ce;page+=4096){
+        if(!Process::IsPaused())return;
+        bool exec=false;if(!codeMemory.page(page,raw,exec))continue;++codePages;
+        for(U i=0;i<4096;i+=4){
+            U w=0;std::memcpy(&w,raw+i,4);
+            if((w>>28)==15||(w&0x0F7F0000)!=0x051F0000)continue;
+            U at=page+i;int64_t lp=int64_t(at)+8+((w&0x00800000)?1:-1)*int64_t(w&0xFFF);
+            U literal=0;
+            if(lp>=page&&lp<=int64_t(page)+4092&&!(lp&3))std::memcpy(&literal,raw+(lp-page),4);
+            else if(lp>=cb&&lp<=ce-4&&!(lp&3))ship::nativeWord(codeMemory,U(lp),literal);
+            if(literal!=0x004D5BA8)continue;
+            ++xrefs;if(xrefs>96)continue;
+            out+="GLOBAL_XREF="+hex8(at)+" LITERAL="+hex8(U(lp))+"\n";
+            U p=at&~U(0x3F);if(p>=cb+0x80)p-=0x80;
+            add(contexts,std::min(p,ce-0x200));
+        }
+    }
+    for(U p:contexts)cameraWriterWindow(out,p,0x200,unread);
+    for(U vt:classes){
+        if(!Process::IsPaused())return;
+        if(methods.size()>=64)break;
+        U fn[16]={};
+        if(!codeMemory.read(vt,fn,sizeof(fn)))continue;
+        cameraWriterWindow(out,vt,0x40,unread);
+        for(unsigned j=0;j<12&&methods.size()<64;++j){
+            U p=fn[j];if(p<cb||p>ce-0x200||(p&3)||
+                std::find(methods.begin(),methods.end(),p)!=methods.end())continue;
+            methods.push_back(p);
+            out+="METHOD TABLE="+hex8(vt)+" SLOT="+hex8(j*4)+" ENTRY="+hex8(p)+"\n";
+            cameraWriterWindow(out,p,0x200,unread);
+        }
+    }
+    out+="MATRICES="+std::to_string(matrices.size())+" REFS_KEPT="+std::to_string(kept)+
+         " PAGES="+std::to_string(pages)+" MISSING="+std::to_string(missing)+
+         " CODE_PAGES="+std::to_string(codePages)+" GLOBAL_XREF_COUNT="+std::to_string(xrefs)+
+         " UNREAD="+std::to_string(unread)+"\n";
+    if(!tableSave(path,out)){MessageBox("TXT保存失敗。")();return;}
+    MessageBox("TXT保存成功\n"+filename+"\n行列候補："+std::to_string(matrices.size())+
+               "\n参照："+std::to_string(kept)+"\n読み取りのみ")();
+}
+
 static std::string hex16(uint16_t v) {
     char buf[8]; std::snprintf(buf,sizeof(buf),"%04X",unsigned(v)); return std::string(buf);
 }
@@ -7349,7 +7512,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,10,"Ship Stats JP - test (v0.9.10)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,11,"Ship Stats JP - test (v0.9.11)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -7398,6 +7561,7 @@ int main(void) {
     *shipDiag += new MenuEntry("上画面視点：戦闘カメラ制御をTXT保存（読取のみ）",nullptr,cameraControlExport);
     *shipDiag += new MenuEntry("上画面視点：参照元をTXT保存（読取のみ）",nullptr,cameraOwnerExport);
     *shipDiag += new MenuEntry("視点：全カメラをTXT保存（読取のみ）",nullptr,cameraAllExport);
+    *shipDiag += new MenuEntry("海上視点：内部座標・行列調査（読取のみ）",nullptr,seaGraphExport);
     *shipDiag += new MenuEntry("上画面視点：高さ変更を1回試す（実験）",nullptr,upperEyeStart);
     *shipDiag += new MenuEntry("上画面視点：元座標の高さ変更（実験）",nullptr,upperChildStart);
     *shipDiag += new MenuEntry("上画面視点：注視点補正を1回試す（実験）",nullptr,upperManagerStart);
