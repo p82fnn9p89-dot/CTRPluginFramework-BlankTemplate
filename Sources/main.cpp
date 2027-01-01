@@ -6741,6 +6741,110 @@ static void cameraCallerExport(MenuEntry*) {
                "\n検索済ページ："+std::to_string(pages)+"\n書き込みなし")();
 }
 
+// v0.9.6: paused read-only battle camera controller inspection.
+// No per-frame scan, native invocation, code patch, or RAM write.
+static void cameraControlExport(MenuEntry*) {
+    if(!nameDiagnosticReady(false)||!cameraTraceIdle()||cameraTrace.active||
+       eyeTrial.pending||!specialCodeGuard()||!specialBattlePair()||!Process::IsPaused()){
+        MessageBox("船バトル中に自動機能・試験・記録を停止して実行してください。")();return;
+    }
+    const U guards[][2]={{0x001CD280,0xE594002C},{0x001CD2C0,0xE594007C},
+        {0x001CD2C4,0xE5905004},{0x001CD310,0xEB0402D9},
+        {0x001CD34C,0xEBFF8C5B},{0x00450030,0x0034031C}};
+    for(const auto &g:guards){U v=0;if(!ship::nativeWord(codeMemory,g[0],v)||v!=g[1]){
+        MessageBox("制御処理の固定命令が一致しません。")();return;
+    }}
+    if(!MessageBox("戦闘カメラの制御候補を読み取ります。\nゲームの値は変更しません。実行しますか？",DialogType::DialogYesNo)())return;
+    if(!Process::IsPaused()||!cameraTraceIdle()||!specialBattlePair())return;
+    std::string filename,path;
+    for(unsigned i=0;i<100;++i){
+        char n[48];std::snprintf(n,sizeof(n),"ship_camera_control_%02u.txt",i);
+        filename=n;path="/luma/plugins/000400000005C300/"+filename;
+        int e=File::Exists(path);if(e==0)break;
+        if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}
+        path.clear();
+    }
+    if(path.empty()){MessageBox("出力先が満杯です。")();return;}
+    U root=0,rb[0xC4/4]={},scene[0x84/4]={},wrap[2]={},cameraVT=0;
+    if(!reflectReadGlobal(0x004D5BFC,root)||!ammoRead(root,rb,sizeof(rb))||
+       rb[0]!=0x0042D048||!ammoRead(rb[0x2C/4],scene,sizeof(scene))||
+       scene[0]!=root||!ammoRead(scene[0x2C/4],wrap,sizeof(wrap))||
+       wrap[0]!=0x0042D938||!ammoRead(wrap[1],&cameraVT,4)||cameraVT!=0x00450030){
+        MessageBox("戦闘画面と上画面カメラの参照を確認できません。")();return;
+    }
+    std::string out="Slime MoriMori 3 JP v0.9.6 - battle camera controller candidates, read only\n";
+    out+="ROOT="+hex8(root)+" SCENE="+hex8(rb[0x2C/4])+" CAMERA="+hex8(wrap[1])+"\n";
+    struct Node {U ptr,vt;};
+    std::vector<Node> nodes;
+    unsigned unread=0;
+    auto dump=[&](const std::string &label,U p,U size){
+        U data[0x180/4]={};
+        out+="\nRAM "+label+" BASE="+hex8(p)+" SIZE="+hex8(size)+"\n";
+        if(size>sizeof(data)||!ammoRead(p,data,size)){out+="UNREAD\n";return false;}
+        for(U i=0;i<size;i+=4){
+            if(!(i&15))out+=hex8(p+i)+":";
+            out+=" "+hex8(data[i/4]);
+            if((i&15)==12||i+4==size)out+="\n";
+        }
+        for(const auto &n:nodes)if(n.ptr==p)return true;
+        nodes.push_back({p,data[0]});return true;
+    };
+    dump("ROOT",root,0xC4);
+    dump("SCENE",rb[0x2C/4],0x84);
+    dump("CAMERA_WRAPPER",scene[0x2C/4],0x40);
+    dump("CAMERA",wrap[1],0x80);
+    dump("UPPER_MATRIX",rb[0x60/4],0x80);
+    for(U off:{0x7Cu,0x80u,0x90u,0x9Cu,0x54u,0x88u}){
+        U p=rb[off/4];
+        if(!dump("ROOT+"+hex8(off),p,0x100))continue;
+        // Only follow selected word-aligned, mapped pointers; no recursive search.
+        if(off==0x7C){
+            U control=0;
+            if(ammoRead(p+4,&control,4)&&dump("CONTROL(wrapper+4)",control,0x180)){
+                for(U sub:{4u,0xCu,0x10u,0x14u,0x18u,0x1Cu,0x20u}){
+                    U q=0;if(ammoRead(control+sub,&q,4))
+                        dump("CONTROL+"+hex8(sub),q,0x100);
+                }
+            }
+        }
+    }
+    U camChild=0;
+    if(ammoRead(wrap[1]+0x10,&camChild,4))dump("CAMERA_CHILD",camChild,0x180);
+    // Scene routine's extended fields are candidates only; not assumed to be
+    // owned by this instance. Read the small fixed range when mapped.
+    dump("ROOT_EXTENDED_CANDIDATE",root+0x22E8,0x20);
+    const U windows[][2]={{0x001CD000,0x600},{0x001B0300,0xA00},
+        {0x002CDD00,0x600},{0x002C3200,0x400},{0x0029A300,0x400},
+        {0x00277104,0x480},{0x0033FF78,0x600},{0x0042D048,0x60}};
+    for(const auto &w:windows)cameraWriterWindow(out,w[0],w[1],unread);
+    // Export bounded virtual method windows for the discovered objects.
+    std::vector<U> seenTables,seenMethods;
+    for(const auto &n:nodes){
+        if(!Process::IsPaused()){MessageBox("一時停止解除。診断中止。")();return;}
+        U vt=n.vt;
+        if(vt<0x003F7000||vt>0x004CFFC0||(vt&3)||
+           std::find(seenTables.begin(),seenTables.end(),vt)!=seenTables.end())continue;
+        U methods[16]={};if(!codeMemory.read(vt,methods,sizeof(methods)))continue;
+        seenTables.push_back(vt);
+        out+="VTABLE OBJECT="+hex8(n.ptr)+" TABLE="+hex8(vt)+"\n";
+        cameraWriterWindow(out,vt,sizeof(methods),unread);
+        for(unsigned j=0;j<8;++j){
+            U m=methods[j];
+            if(m<0x00100000||m>0x003F6D00||(m&3)||
+               std::find(seenMethods.begin(),seenMethods.end(),m)!=seenMethods.end())continue;
+            if(seenMethods.size()>=48)break;
+            seenMethods.push_back(m);
+            out+="METHOD SLOT="+hex8(j*4)+" TABLE="+hex8(vt)+" ENTRY="+hex8(m)+"\n";
+            cameraWriterWindow(out,m,0x300,unread);
+        }
+    }
+    out+="NODES="+std::to_string(nodes.size())+" TABLES="+std::to_string(seenTables.size())+
+         " METHODS="+std::to_string(seenMethods.size())+" UNREAD_WORDS="+std::to_string(unread)+"\n";
+    if(!tableSave(path,out)){MessageBox("TXT保存失敗。")();return;}
+    MessageBox("TXT保存成功\n"+filename+"\n確認した参照："+std::to_string(nodes.size())+
+               "\n書き込みなし")();
+}
+
 static std::string hex16(uint16_t v) {
     char buf[8]; std::snprintf(buf,sizeof(buf),"%04X",unsigned(v)); return std::string(buf);
 }
@@ -6855,7 +6959,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,5,"Ship Stats JP - test (v0.9.5)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,6,"Ship Stats JP - test (v0.9.6)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -6901,6 +7005,7 @@ int main(void) {
     *shipDiag += new MenuEntry("反撃演出：カメラ本体と制御処理をTXT保存（読取のみ）",nullptr,cameraCodeExport);
     *shipDiag += new MenuEntry("上画面視点：座標設定処理をTXT保存（読取のみ）",nullptr,cameraWriterExport);
     *shipDiag += new MenuEntry("上画面視点：座標処理の呼出元をTXT保存（読取のみ）",nullptr,cameraCallerExport);
+    *shipDiag += new MenuEntry("上画面視点：戦闘カメラ制御をTXT保存（読取のみ）",nullptr,cameraControlExport);
     *shipDiag += new MenuEntry("上画面視点：高さ変更を1回試す（実験）",nullptr,upperEyeStart);
     *shipDiag += new MenuEntry("上画面視点：元座標の高さ変更（実験）",nullptr,upperChildStart);
     *shipDiag += new MenuEntry("上画面視点：状態確認・終了",nullptr,upperEyeReport);
