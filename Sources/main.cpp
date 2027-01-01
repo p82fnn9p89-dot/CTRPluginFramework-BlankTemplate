@@ -6133,19 +6133,19 @@ static void cameraTraceSave(MenuEntry*){
        "\n記録数："+std::to_string(t.frames.size()))();
 }
 
-// v0.8.5: bounded follow-up static scan; no battle, writes or native calls.
+// v0.8.6: matrix producer and scene base; read-only static scan.
 static void cameraCodeExport(MenuEntry*){
     if(!nameDiagnosticReady(false)||!cameraTraceIdle()||cameraTrace.active||!specialCodeGuard()){
         MessageBox("自動機能・記録を停止し、ゲーム停止状態で実行してください。")();return;
     }
     const U checks[][2]={{0x0018B4F8,0xE59F0420},{0x0018B920,0x004D5BFC},
-        {0x001F1F38,0xEBFDDD07},{0x001F2F2C,0xEB027AD3},{0x001F2D40,0xEA027B54},{0x0042D048,0x001F31D8},{0x0042FD14,0x0021EB24}};
+        {0x00275100,0x1BFEA716},{0x0021E8D8,0xEA047B3D},{0x001F2910,0xEB04F94E},{0x0042D048,0x001F31D8},{0x0042FD14,0x0021EB24}};
     for(const auto &c:checks){U w=0;if(!ship::nativeWord(codeMemory,c[0],w)||w!=c[1]){
         MessageBox("確認済み命令と不一致。診断中止。")();return;
     }}
     std::string path,filename;
     for(U i=0;i<100;++i){
-        char n[48];std::snprintf(n,sizeof(n),"ship_camera_code2_%02u.txt",unsigned(i));
+        char n[48];std::snprintf(n,sizeof(n),"ship_camera_code3_%02u.txt",unsigned(i));
         filename=n;path="/luma/plugins/000400000005C300/"+filename;
         int e=File::Exists(path);if(e==0)break;
         if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}
@@ -6155,12 +6155,12 @@ static void cameraCodeExport(MenuEntry*){
     MessageBox("読み取り専用の参照検索を実行します。\n終了までメニューを閉じずにお待ちください。")();
     if(!Process::IsPaused())return;
     const U begin=0x00100000,end=0x003F7000;
-    const U literals[]={0x004D5BFC,0x0042D048,0x0042FD14};
-    const U calls[]={0x00291A80,0x00291A98,0x00291AD4,0x0021ED60,0x0033D700,0x0028C5D4};
+    const U literals[]={0x0044FE6C,0x00428310,0x00502988,0x00443110};
+    const U calls[]={0x0021ED60,0x0033D5D4,0x00330E50,0x00275638,0x0027562C,0x0033D734,0x0033DA0C,0x002F2B90,0x00275590};
     constexpr U NL=sizeof(literals)/sizeof(literals[0]),NC=sizeof(calls)/sizeof(calls[0]);
     unsigned counts[NL+NC]={},kept[NL+NC]={},unread=0,pages=0,missing=0,self=0;
     std::vector<U> contexts;
-    std::string out="Slime MoriMori 3 JP v0.8.5 - scene base and camera references, read only\n";
+    std::string out="Slime MoriMori 3 JP v0.8.6 - scene matrix producer and view references, read only\n";
     alignas(4) uint8_t raw[4096];
     for(U page=begin;page<end;page+=4096){
         bool exec=false;if(!codeMemory.page(page,raw,exec)){++missing;continue;}++pages;
@@ -6181,11 +6181,9 @@ static void cameraCodeExport(MenuEntry*){
                 for(U j=0;j<NC;++j)if(d==calls[j]){kind=NL+j;target=calls[j];break;}
             }
             if(kind>=NL+NC)continue;
-            if((a==0x0018B4F8&&target==0x004D5BFC)||(a==0x001F2F2C&&target==0x00291A80)||(a==0x001F2D40&&target==0x00291A98))++self;
+            if((a==0x00275100&&target==0x0021ED60)||(a==0x0021E8D8&&target==0x0033D5D4)||(a==0x001F2910&&target==0x00330E50))++self;
             ++counts[kind];
-            // The first 128 root references were exported by v0.8.4.
-            if(kind==0&&counts[kind]<=128)continue;
-            if(kept[kind]>=(kind==0?512u:64u))continue;
+            if(kept[kind]>=64u)continue;
             ++kept[kind];
             out+="XREF K="+std::to_string(kind)+" AT="+hex8(a)+" WORD="+hex8(w)+" TARGET="+hex8(target)+"\n";
             U base=a&~U(0x3F);
@@ -6203,9 +6201,10 @@ static void cameraCodeExport(MenuEntry*){
         stop=std::max(stop,a+0x180);
     }
     if(stop)specialCodeWindow(out,start,stop-start,unread);
-    const U windows[][2]={{0x00290E00,0x1000},{0x0028C300,0x600},
-        {0x0033D600,0x500},{0x001F2038,0x8C8},{0x001F2CD0,0x500},
-        {0x0021ED60,0x200},{0x0042D048,0x80},{0x0042FD14,0x80}};
+    const U windows[][2]={{0x00275070,0xA00},{0x0033D540,0x700},
+        {0x00330E00,0x180},{0x002F2B10,0x300},{0x0029A3D4,0x80},
+        {0x002C2140,0x200},{0x0029223C,0xD0},{0x002CD650,0x180},
+        {0x0044FE6C,0x40},{0x00428310,0x80},{0x00443110,0x40}};
     for(const auto &w:windows)specialCodeWindow(out,w[0],w[1],unread);
     for(U j=0;j<NL+NC;++j)out+="COUNT K="+std::to_string(j)+" TOTAL="+std::to_string(counts[j])+" KEPT="+std::to_string(kept[j])+"\n";
     out+="PAGES="+std::to_string(pages)+" MISSING="+std::to_string(missing)+
@@ -6328,7 +6327,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,8,5,"Ship Stats JP - test (v0.8.5)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,8,6,"Ship Stats JP - test (v0.8.6)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -6371,7 +6370,7 @@ int main(void) {
     *shipDiag += new MenuEntry("敵側の反撃：カメラ記録開始（読取のみ）",nullptr,cameraTraceStart);
     *shipDiag += new MenuEntry("通常戦闘：会心時のカメラ記録開始（読取のみ）",nullptr,cameraBaselineStart);
     *shipDiag += new MenuEntry("カメラ記録終了・TXT保存",nullptr,cameraTraceSave);
-    *shipDiag += new MenuEntry("反撃演出：カメラ基礎処理検索（読取のみ）",nullptr,cameraCodeExport);
+    *shipDiag += new MenuEntry("反撃演出：視点行列の生成元検索（読取のみ）",nullptr,cameraCodeExport);
     cameraTraceRunner=new MenuEntry("カメラ記録処理（操作不要）",cameraTraceRun);
     *shipDiag += cameraTraceRunner;
     *shipDiag += new MenuEntry("自動装填：弾の状態をTXT保存（読取のみ）",nullptr,ammoSnapshot);
