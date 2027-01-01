@@ -5929,8 +5929,8 @@ struct CameraTraceData {
     bool active=false,triggered=false,baseline=false;
     U playerClass=0,enemyClass=0;
     U root=0,playerModel=0,enemyModel=0,playerInstance=0,enemyInstance=0;
-    U after=0,stop=0,pre=0;
-    uint64_t start=0,last=0;
+    U after=0,stop=0,pre=0,ringNext=0,damage=0,lastHP=0;
+    uint64_t start=0,last=0,firstSample=0;
     std::vector<CameraTraceNode> nodes;
     std::vector<CameraTraceFrame> frames;
 };
@@ -5964,7 +5964,7 @@ static void cameraTraceBegin(bool baseline){
        !ammoRead(t.root,root,sizeof(root))||root[0]!=0x0042D048){
         MessageBox("反撃発動前の戦闘と3D画面の参照を確認できません。")();return;
     }
-    t.playerClass=player[0];t.enemyClass=enemy[0];
+    t.playerClass=player[0];t.enemyClass=enemy[0];t.lastHP=player[0xC0/4];
     t.playerModel=player[1];t.enemyModel=enemy[1];
     t.playerInstance=player[0x58/4];t.enemyInstance=enemy[0x58/4];
     auto add=[&](U origin,U p,U size){
@@ -5975,9 +5975,17 @@ static void cameraTraceBegin(bool baseline){
     };
     add(0,ship::SHIP_PLAYER,0xFC);add(0,ship::SHIP_ENEMY,enemySize);
     add(0x004D5BFC,t.root,0xC4);
-    for(U off:{0x60u,0x18u,0x1Cu,0x2Cu,0x34u,0x4Cu,0x54u,0x58u,
-                 0x84u,0x88u,0x8Cu,0x90u,0x94u})
-        add(t.root+off,root[off/4],0x100);
+    if(baseline){
+        // Reuse the same matrix and lower view; add previously omitted
+        // root-owned candidates rather than increasing per-sample load.
+        for(U off:{0x60u,0x1Cu,0x2Cu,0x34u,0x4Cu,0x54u,0x58u,
+                   0x24u,0x3Cu,0x50u,0x5Cu,0x7Cu,0x80u,0x90u})
+            add(t.root+off,root[off/4],0x100);
+    }else{
+        for(U off:{0x60u,0x18u,0x1Cu,0x2Cu,0x34u,0x4Cu,0x54u,0x58u,
+                   0x84u,0x88u,0x8Cu,0x90u,0x94u})
+            add(t.root+off,root[off/4],0x100);
+    }
     U scene=root[0x2C/4],view=0,target=0;
     if(ammoRead(scene+0x3C,&view,4)){
         add(scene+0x3C,view,0x100);
@@ -5994,7 +6002,7 @@ static void cameraTraceBegin(bool baseline){
     t.frames.reserve(96);
     t.start=svcGetSystemTick();t.active=true;
     cameraTrace=std::move(t);cameraTraceRunner->Enable();
-    MessageBox(baseline?"通常視点の記録開始\nメニューを閉じ、操作せず10秒ほど待ってください。\nその後、記録終了・TXT保存を選んでください。":"記録開始\nメニューを閉じ、敵専用船の反撃を1回発生させてください。\n反撃後10秒ほど待ってから記録を保存してください。")();
+    MessageBox(baseline?"通常視点の連続記録開始（最大90秒）\n会心の一撃で自船に視点が寄ったら、3秒待って記録終了・TXT保存を選んでください。":"記録開始\nメニューを閉じ、敵専用船の反撃を1回発生させてください。\n反撃後10秒ほど待ってから記録を保存してください。")();
 }
 static void cameraTraceStart(MenuEntry*){cameraTraceBegin(false);}
 static void cameraBaselineStart(MenuEntry*){cameraTraceBegin(true);}
@@ -6034,9 +6042,16 @@ static void cameraTraceRun(MenuEntry *e){
         if(ammoRead(n.ptr,f.data[i],n.size))f.valid|=1u<<i;
     }
     if(t.baseline){
-        t.frames.push_back(f);
-        if(!f.data[0][0xC0/4]||!f.data[1][0xC0/4])cameraTraceStop(2);
-        else if(t.frames.size()>=64)cameraTraceStop(3);
+        if(!t.firstSample)t.firstSample=now;
+        U hp=f.data[0][0xC0/4];
+        if(hp<t.lastHP)++t.damage;
+        t.lastHP=hp;
+        // Keep the most recent 96 samples. No allocation or full-buffer
+        // shifting while recording; rearrange only when saving.
+        if(t.frames.size()<96)t.frames.push_back(f);
+        else {t.frames[t.ringNext]=f;t.ringNext=(t.ringNext+1)%96;}
+        if(!hp||!f.data[1][0xC0/4])cameraTraceStop(2);
+        else if(now-t.firstSample>=268123480ULL*90)cameraTraceStop(3);
         return;
     }
     U stage=f.data[1][0x124/4],motion=f.data[1][0x3C/4]&0xFF;
@@ -6053,20 +6068,25 @@ static void cameraTraceSave(MenuEntry*){
     if(cameraTrace.active)cameraTraceStop(4);
     auto &t=cameraTrace;
     if(t.frames.empty()){MessageBox("記録がありません。")();return;}
+    if(t.baseline&&t.ringNext){
+        std::rotate(t.frames.begin(),t.frames.begin()+t.ringNext,t.frames.end());
+        t.ringNext=0;
+    }
     std::string path,filename;
     for(unsigned i=0;i<100;++i){
-        char n[48];std::snprintf(n,sizeof(n),t.baseline?"ship_camera_normal_%02u.txt":"ship_camera_trace_%02u.txt",i);
+        char n[48];std::snprintf(n,sizeof(n),t.baseline?"ship_camera_hit_%02u.txt":"ship_camera_trace_%02u.txt",i);
         filename=n;path="/luma/plugins/000400000005C300/"+filename;
         int e=File::Exists(path);if(e==0)break;
         if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out=t.baseline?"Slime MoriMori 3 JP v0.8.1 - normal camera baseline, read only\n":"Slime MoriMori 3 JP v0.8.1 - native enemy counter, read only\n";
+    std::string out=t.baseline?"Slime MoriMori 3 JP v0.8.2 - normal camera rolling hit record, read only\n":"Slime MoriMori 3 JP v0.8.2 - native enemy counter, read only\n";
     out+="BASELINE="+std::to_string(t.baseline)+" PLAYER_CLASS="+hex8(t.playerClass)+" ENEMY_CLASS="+hex8(t.enemyClass)+"\n";
     out+="TRIGGER="+std::to_string(t.triggered)+" PRE="+std::to_string(t.pre)+
          " POST="+std::to_string(t.after)+" STOP="+std::to_string(t.stop)+
          " FRAMES="+std::to_string(t.frames.size())+"\n";
     out+="STOP 1=battle changed 2=HP zero 3=complete 4=manual\n";
+    if(t.baseline)out+="PLAYER_DAMAGE_EVENTS="+std::to_string(t.damage)+"\n";
     for(U j=0;j<t.nodes.size();++j){
         const auto &n=t.nodes[j];
         out+="NODE "+std::to_string(j)+" ORIGIN="+hex8(n.origin)+" PTR="+hex8(n.ptr)+" SIZE="+hex8(n.size)+"\n";
@@ -6100,9 +6120,16 @@ static void cameraTraceSave(MenuEntry*){
         for(U a:{0x0021EB24u,0x0021ED84u,0x0021E8C4u,0x0021ED94u,0x0021F248u})
             specialCodeWindow(out,a,0x200,unread);
     }
+    if(t.baseline){
+        // Read-only code context for the scene owner. Never call methods.
+        specialCodeWindow(out,0x0042D048,0x40,unread);
+        for(U a:{0x001F31D8u,0x00261B18u,0x001F2C84u,0x001F2A04u,
+                 0x001F29E0u,0x001F1EC8u,0x001F29ACu,0x001F2BD0u,0x001F2C54u})
+            specialCodeWindow(out,a,0x300,unread);
+    }
     out+="CODE_UNREAD="+std::to_string(unread)+"\n";
     if(!tableSave(path,out)){MessageBox("TXT保存失敗。記録保持中。")();return;}
-    MessageBox("TXT保存成功\n"+filename+(t.baseline?"\n通常視点記録":"\n反撃検出："+std::to_string(t.triggered))+
+    MessageBox("TXT保存成功\n"+filename+(t.baseline?"\n自船HP減少回数："+std::to_string(t.damage):"\n反撃検出："+std::to_string(t.triggered))+
        "\n記録数："+std::to_string(t.frames.size()))();
 }
 
@@ -6220,7 +6247,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,8,1,"Ship Stats JP - test (v0.8.1)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,8,2,"Ship Stats JP - test (v0.8.2)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -6261,7 +6288,7 @@ int main(void) {
     *shipDiag += new MenuEntry("反撃演出：動作制御フラグ試験（実験）",nullptr,lockedMotionStart);
     *shipDiag += new MenuEntry("反撃演出：上画面の参照をTXT保存（読取のみ）",nullptr,upperCameraExport);
     *shipDiag += new MenuEntry("敵側の反撃：カメラ記録開始（読取のみ）",nullptr,cameraTraceStart);
-    *shipDiag += new MenuEntry("通常戦闘：カメラ記録開始（読取のみ）",nullptr,cameraBaselineStart);
+    *shipDiag += new MenuEntry("通常戦闘：会心時のカメラ記録開始（読取のみ）",nullptr,cameraBaselineStart);
     *shipDiag += new MenuEntry("カメラ記録終了・TXT保存",nullptr,cameraTraceSave);
     cameraTraceRunner=new MenuEntry("カメラ記録処理（操作不要）",cameraTraceRun);
     *shipDiag += cameraTraceRunner;
