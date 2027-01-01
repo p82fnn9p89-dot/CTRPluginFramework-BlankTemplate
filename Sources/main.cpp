@@ -7379,7 +7379,7 @@ static void seaCutDispatchExport(MenuEntry*) {
 }
 
 
-// v0.9.20: v0.9.14's native camera invocation has been removed.
+// v0.9.21: v0.9.14's native camera invocation has been removed.
 // Inspect the faulting instructions and resource records while paused.
 // No game writes, native invocations, hooks, or background scans.
 static void seaCutFaultExport(MenuEntry*) {
@@ -7396,14 +7396,14 @@ static void seaCutFaultExport(MenuEntry*) {
     }
     std::string path,filename;
     for(unsigned i=0;i<100;++i){
-        char n[48];std::snprintf(n,sizeof(n),"ship_camera_lookup_%02u.txt",i);
+        char n[48];std::snprintf(n,sizeof(n),"ship_camera_preflight_%02u.txt",i);
         filename=n;path="/luma/plugins/000400000005C300/"+filename;
         int e=File::Exists(path);if(e==0)break;
         if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}
         path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.9.20 - camera fault investigation, read only\n";
+    std::string out="Slime MoriMori 3 JP v0.9.21 - camera fault investigation, read only\n";
     out+="PREVIOUS_FAULT_PC=002FA6C0 LR=00295E20 FAR=00000014\n";
     out+="OWNER="+hex8(owner)+" STATE="+hex8(o[9])+" CAM="+hex8(o[7])+
         " SECOND="+hex8(o[8])+" RECORD_BEGIN="+hex8(o[3])+" END="+hex8(o[4])+"\n";
@@ -7503,6 +7503,19 @@ static void seaCutFaultExport(MenuEntry*) {
                                     if(!dispatchName.empty()&&name==dispatchName){
                                         U tag12=0;bool valid12=smokeRead(U(dp),tag12)&&tag12==0x4D4E4143;
                                         out+="LOOKUP12_MATCH resource="+std::to_string(i)+" selected="+std::to_string(i==recordIndex)+" object="+hex8(U(dp))+" CANM="+std::to_string(valid12)+"\n";
+                                        if(valid12&&i==1&&name=="eruption"){
+                                            U duration=0,tracks=0,rel=0,dictTag=0;
+                                            bool header=dp+0x20<=int64_t(data)+size&&smokeRead(U(dp)+0x14,duration)&&smokeRead(U(dp)+0x18,tracks)&&smokeRead(U(dp)+0x1C,rel);
+                                            int64_t nested=dp+0x1C+int32_t(rel);
+                                            bool nestedOK=header&&nested>=data&&nested+12<=int64_t(data)+size&&smokeRead(U(nested),dictTag)&&dictTag==0x54434944;
+                                            U binding=0,secondBinding=0;
+                                            bool bindings=smokeRead(o[7]+0x64,binding)&&smokeRead(o[8]+0x64,secondBinding);
+                                            out+="PREFLIGHT_RESOURCE1="+hex8(p)+" ANIM="+hex8(U(dp))+" DURATION_BITS="+hex8(duration)+" TRACKS="+std::to_string(tracks)+" NESTED_DICT_OK="+std::to_string(nestedOK)+"\n";
+                                            out+="PREFLIGHT_BINDINGS_READ="+std::to_string(bindings)+" ACTIVE="+hex8(binding)+" SECOND="+hex8(secondBinding)+"\n";
+                                            out+="PREFLIGHT_DATA_OK="+std::to_string(header&&nestedOK&&tracks==3&&duration==0x437A0000)+"\n";
+                                            out+="PREFLIGHT_NATIVE_CALL=NOT_EXECUTED\n";
+                                        }
+
                                     }
                                     if(name=="eruption"){
                                         out+="ERUPTION dictionary_index_only="+std::to_string(j)+"\n";
@@ -7547,7 +7560,7 @@ static void seaCutFaultExport(MenuEntry*) {
             }
         }
     }
-    // v0.9.20: inspect the live Normal binding and its paired controllers.
+    // v0.9.21: inspect the live Normal binding and its paired controllers.
     // These are candidate argument objects, not a validated native ABI.
     // No invocation, patch, or game-memory write is performed.
     out+="\nARGUMENT_CANDIDATES_READ_ONLY\n";
@@ -7910,7 +7923,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,20,"Ship Stats JP - test (v0.9.20)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,21,"Ship Stats JP - test (v0.9.21)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -7959,7 +7972,7 @@ int main(void) {
     *shipDiag += new MenuEntry("上画面視点：戦闘カメラ制御をTXT保存（読取のみ）",nullptr,cameraControlExport);
     *shipDiag += new MenuEntry("上画面視点：参照元をTXT保存（読取のみ）",nullptr,cameraOwnerExport);
     *shipDiag += new MenuEntry("視点：全カメラをTXT保存（読取のみ）",nullptr,cameraAllExport);
-    *shipDiag += new MenuEntry("反撃演出：演出番号12の参照をTXT保存（読取のみ）",nullptr,seaCutFaultExport);
+    *shipDiag += new MenuEntry("反撃演出：再生前チェックをTXT保存（読取のみ）",nullptr,seaCutFaultExport);
     *shipDiag += new MenuEntry("反撃演出：カメラ切替処理をTXT保存（読取のみ）",nullptr,seaCutDispatchExport);
     *shipDiag += new MenuEntry("海上視点：内部座標・行列調査（読取のみ）",nullptr,seaGraphExport);
     *shipDiag += new MenuEntry("上画面視点：高さ変更を1回試す（実験）",nullptr,upperEyeStart);
