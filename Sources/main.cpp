@@ -6133,11 +6133,27 @@ static void cameraTraceSave(MenuEntry*){
        "\n記録数："+std::to_string(t.frames.size()))();
 }
 
-// v0.8.7: one paused live snapshot of the registered view managers.
-// Bounded reads only. No game writes, hooks or native method invocation.
+// v0.8.8: one paused, bounded discovery of copies of the registered
+// view matrix. The visibility object itself is NOT a camera controller.
+// No writes, hooks, native calls or per-frame memory scans.
+static bool cameraMatrixRead(U a,void *dst,U size){
+    if(!Process::IsPaused()||!dst||!size||(a&3))return false;
+    const uint64_t end=uint64_t(a)+size;
+    if(!((a>=0x08100000&&end<=0x08800000)||
+         (a>=0x004B8000&&end<=0x00510000)))return false;
+    MemInfo mi;PageInfo pi;
+    if(R_FAILED(svcQueryMemory(&mi,&pi,a))||
+       !(static_cast<U>(mi.perm)&MEMPERM_READ)||a<mi.base_addr||
+       end>uint64_t(mi.base_addr)+mi.size)return false;
+    std::memcpy(dst,reinterpret_cast<const void*>(uintptr_t(a)),size);
+    return true;
+}
+static bool cameraMatrixEqual(U a,U b){
+    return a==b||((a&0x7FFFFFFFu)==0&&(b&0x7FFFFFFFu)==0);
+}
 static void cameraCodeExport(MenuEntry*){
     if(!nameDiagnosticReady(false)||!cameraTraceIdle()||cameraTrace.active||
-       !specialCodeGuard()||!specialBattlePair()){
+       !specialCodeGuard()||!specialBattlePair()||!Process::IsPaused()){
         MessageBox("船バトル中に自動機能・記録を停止して実行してください。")();return;
     }
     const U checks[][2]={{0x0027510C,0xE4040060},{0x002753C4,0xEBFF2929},
@@ -6145,95 +6161,117 @@ static void cameraCodeExport(MenuEntry*){
     for(const auto &c:checks){U w=0;if(!ship::nativeWord(codeMemory,c[0],w)||w!=c[1]){
         MessageBox("確認済み命令と不一致。診断中止。")();return;
     }}
-    U root=0,cls=0,pc=0,ec=0;
+    U root=0,cls=0,pc=0,ec=0,view=0,manager=0,registered=0;
+    U raw[13]={};
     if(!reflectReadGlobal(0x004D5BFC,root)||!smokeRead(root,cls)||cls!=0x0042D048||
-       !memory.read(ship::SHIP_PLAYER,pc)||!memory.read(ship::SHIP_ENEMY,ec)){
-        MessageBox("戦闘シーンを確認できません。")();return;
+       !memory.read(ship::SHIP_PLAYER,pc)||!memory.read(ship::SHIP_ENEMY,ec)||
+       !smokeRead(root+0x60,view)||!ammoRead(view,raw,sizeof(raw))||raw[0]!=0x0042FD14||
+       !reflectReadGlobal(0x004D5C44,manager)||!ammoRead(manager+0x30,&registered,4)||
+       registered!=view){
+        MessageBox("登録済み視点行列を確認できません。")();return;
+    }
+    U *seed=raw+1;
+    unsigned distinct=0;
+    for(unsigned i=0;i<12;++i){
+        float f=0;std::memcpy(&f,&seed[i],4);
+        if(!std::isfinite(f)){
+            MessageBox("視点行列が不正です。")();return;
+        }
+        if(std::fabs(f)>0.0001f&&std::fabs(f-1.0f)>0.0001f)++distinct;
+    }
+    if(distinct<4){MessageBox("視点行列の特徴が不足しています。")();return;}
+    if(!MessageBox("戦闘中の行列を1回だけ検索します。\n読み取りのみ・数秒かかる場合があります。\n実行しますか？",DialogType::DialogYesNo)())return;
+    if(!Process::IsPaused()||!specialBattlePair()||!cameraTraceIdle()){
+        MessageBox("戦闘状態が変わりました。")();return;
+    }
+    U fresh[13]={};
+    if(!ammoRead(view,fresh,sizeof(fresh))||std::memcmp(fresh,raw,sizeof(raw))){
+        MessageBox("行列が変化しました。再実行してください。")();return;
     }
     std::string path,filename;
     for(unsigned i=0;i<100;++i){
-        char n[48];std::snprintf(n,sizeof(n),"ship_camera_manager_%02u.txt",i);
+        char n[48];std::snprintf(n,sizeof(n),"ship_camera_matrix_%02u.txt",i);
         filename=n;path="/luma/plugins/000400000005C300/"+filename;
         int e=File::Exists(path);if(e==0)break;
         if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}
         path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.8.7 - registered view managers, read only\n";
-    out+="ROOT="+hex8(root)+" PLAYER_CLASS="+hex8(pc)+" ENEMY_CLASS="+hex8(ec)+"\n";
-    struct Node {U ptr,size;unsigned depth;};
-    std::vector<Node> nodes;
-    std::vector<U> tables,methods;
-    unsigned unread=0,rejected=0;
-    auto add=[&](U origin,U p,U size,unsigned depth){
-        if(nodes.size()>=48||!p)return;
-        for(const auto &n:nodes)if(n.ptr==p){
-            out+="LINK "+hex8(origin)+" -> "+hex8(p)+"\n";return;
+    std::string out="Slime MoriMori 3 JP v0.8.8 - paused matrix copies, read only\n";
+    out+="ROOT="+hex8(root)+" PLAYER_CLASS="+hex8(pc)+" ENEMY_CLASS="+hex8(ec)+
+         "\nMANAGER="+hex8(manager)+" VIEW="+hex8(view)+" REGISTERED="+hex8(registered)+"\nSEED";
+    for(unsigned i=0;i<12;++i)out+=" "+hex8(seed[i]);
+    out+="\n";
+    U trans[12]={};
+    for(unsigned r=0;r<3;++r)for(unsigned c=0;c<4;++c)trans[c*3+r]=seed[r*4+c];
+    struct Match{U a;unsigned kind;};
+    std::vector<Match> matches;
+    unsigned direct=0,transpose=0,unread=0;
+    U bytes=0;
+    const U ranges[][2]={{0x08100000,0x08800000},{0x004B8000,0x00510000}};
+    // Copy up to 4 KiB + 44 bytes of overlap, no reading outside a mapped region.
+    // Candidate starts belong to the primary chunk only.
+    U block[1024+11]={};
+    for(const auto &range:ranges){
+        U a=range[0];
+        while(a<range[1]){
+            if(!Process::IsPaused()){MessageBox("一時停止が解除されました。中止。")();return;}
+            MemInfo mi;PageInfo pi;
+            if(R_FAILED(svcQueryMemory(&mi,&pi,a))||a<mi.base_addr||
+               uint64_t(mi.base_addr)+mi.size<=a){++unread;a+=0x1000;continue;}
+            U end=static_cast<U>(std::min<uint64_t>(range[1],uint64_t(mi.base_addr)+mi.size));
+            if(!(static_cast<U>(mi.perm)&MEMPERM_READ)){a=end;continue;}
+            while(a<end){
+                const U step=std::min<U>(0x1000,end-a);
+                const U size=std::min<U>(step+44,end-a);
+                if(cameraMatrixRead(a,block,size)){
+                    bytes+=step;
+                    for(U off=0;off<step&&off+48<=size;off+=4){
+                        const U *v=block+off/4;
+                        // Distinctive translation first, then all twelve words.
+                        for(unsigned kind=0;kind<2;++kind){
+                            const U *pat=kind?trans:seed;
+                            const unsigned key=kind?9:3;
+                            if(!cameraMatrixEqual(v[key],pat[key]))continue;
+                            bool equal=true;
+                            for(unsigned j=0;j<12;++j)
+                                if(!cameraMatrixEqual(v[j],pat[j])){equal=false;break;}
+                            if(!equal)continue;
+                            if(kind)++transpose;else ++direct;
+                            if(matches.size()<32)matches.push_back({a+off,kind});
+                        }
+                    }
+                }else ++unread;
+                a+=step;
+            }
         }
-        U buf[0x180/4]={};
-        if(size>sizeof(buf)||!ammoRead(p,buf,size)){
-            ++rejected;return;
-        }
-        nodes.push_back({p,size,depth});
-        out+="NODE "+hex8(origin)+" -> "+hex8(p)+" SIZE="+hex8(size)+
-             " DEPTH="+std::to_string(depth)+"\n";
-        out+="\nRAM BASE="+hex8(p)+" SIZE="+hex8(size)+"\n";
-        for(U off=0;off<size;off+=4){
-            if(off%16==0)out+=hex8(p+off)+":";
-            out+=" "+hex8(buf[off/4]);
-            if(off%16==12||off+4==size)out+="\n";
-        }
-        U first=buf[0],m=0;
-        if(first>=0x00410000&&first<0x004B7300&&!(first&3)&&
-           ship::nativeWord(codeMemory,first,m)&&m>=0x00100000&&m<0x003F7000&&
-           std::find(tables.begin(),tables.end(),first)==tables.end())tables.push_back(first);
-    };
-    // The culling object at root+60 is registered via 004D5C44.
-    for(U g:{0x004D5C44u,0x004D5C18u,0x004D5C30u,0x004D5C34u,0x004D5C08u,0x004D5BC8u}){
-        U p=0;if(reflectReadGlobal(g,p)){
-            out+="GLOBAL "+hex8(g)+" -> "+hex8(p)+"\n";
-            add(g,p,0x100,0);
+    }
+    // Record only the immediate surroundings of exact hits.
+    for(const auto &m:matches){
+        out+="MATCH "+hex8(m.a)+" KIND="+(m.kind?std::string("TRANSPOSE"):std::string("DIRECT"))+
+             (m.a==view+4?" REGISTERED":"")+"\n";
+        U b[0xE0/4]={};
+        const U pos=m.a-0x60;
+        if(cameraMatrixRead(pos,b,sizeof(b))){
+            out+="RAM BASE="+hex8(pos)+" SIZE="+hex8(sizeof(b))+"\n";
+            for(unsigned i=0;i<sizeof(b)/4;++i){
+                if(i%4==0)out+=hex8(pos+i*4)+":";
+                out+=" "+hex8(b[i]);
+                if(i%4==3)out+="\n";
+            }
         }else ++unread;
+        out+="\n";
     }
-    add(0x004D5BFC,root,0xC4,0);
-    for(U off:{0x60u,0x1Cu,0x24u,0x2Cu,0x34u,0x3Cu,0x50u,0x5Cu,0x84u}){
-        U p=0;if(smokeRead(root+off,p))add(root+off,p,0x100,1);
-    }
-    // Follow readable class-like references only, at most two levels.
-    // First-level managers can also have short pointer arrays, which
-    // are retained as data, but never interpreted as code or invoked.
-    for(size_t i=0;i<nodes.size()&&nodes.size()<48;++i){
-        const Node n=nodes[i];
-        if(n.depth>=2)continue;
-        for(U off=4;off<n.size&&nodes.size()<48;off+=4){
-            U p=0,first=0,m=0;
-            if(!smokeRead(n.ptr+off,p)||!smokeRead(p,first))continue;
-            if(first<0x00410000||first>=0x004B7300||(first&3)||
-               !ship::nativeWord(codeMemory,first,m)||m<0x00100000||m>=0x003F7000)continue;
-            add(n.ptr+off,p,0x100,n.depth+1);
-        }
-    }
-    // Fixed camera registration and manager dispatch code; no whole-code scan.
-    const U windows[][2]={{0x0023F800,0x300},{0x00284900,0x300},
-        {0x00207D80,0x300},{0x00291C00,0x180},{0x001DB000,0x240},
-        {0x0022DD10,0x150},{0x00387354,0x300},{0x003CA3EC,0x100}};
-    for(const auto &w:windows)specialCodeWindow(out,w[0],w[1],unread);
-    for(U table:tables){
-        specialCodeWindow(out,table,0x50,unread);
-        for(U off=0;off<0x40&&methods.size()<80;off+=4){
-            U p=0;
-            if(!ship::nativeWord(codeMemory,table+off,p)||p<0x00100000||
-               p>0x003F6E00||(p&3)||std::find(methods.begin(),methods.end(),p)!=methods.end())continue;
-            methods.push_back(p);
-            out+="METHOD "+hex8(table+off)+" -> "+hex8(p)+"\n";
-            specialCodeWindow(out,p,0x140,unread);
-        }
-    }
-    out+="NODES="+std::to_string(nodes.size())+" TABLES="+std::to_string(tables.size())+
-         " METHODS="+std::to_string(methods.size())+" REJECTED="+std::to_string(rejected)+
-         " UNREAD="+std::to_string(unread)+"\n";
+    unsigned codeUnread=0;
+    const U windows[][2]={{0x00450180,0x80},{0x003424AC,0x200},
+        {0x002BB244,0x80},{0x002F2B90,0x200}};
+    for(const auto &w:windows)specialCodeWindow(out,w[0],w[1],codeUnread);
+    out+="DIRECT="+std::to_string(direct)+" TRANSPOSE="+std::to_string(transpose)+
+         " SAVED="+std::to_string(matches.size())+" BYTES="+std::to_string(bytes)+
+         " UNREAD="+std::to_string(unread)+" CODE_UNREAD="+std::to_string(codeUnread)+"\n";
     if(!tableSave(path,out)){MessageBox("TXT保存失敗。")();return;}
-    MessageBox("TXT保存成功\n"+filename+"\n読み取りのみ")();
+    MessageBox("TXT保存成功\n"+filename+"\n行列一致："+std::to_string(direct)+
+        " / 転置："+std::to_string(transpose)+"\n読み取りのみ")();
 }
 
 static std::string hex16(uint16_t v) {
@@ -6350,7 +6388,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,8,7,"Ship Stats JP - test (v0.8.7)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,8,8,"Ship Stats JP - test (v0.8.8)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -6393,7 +6431,7 @@ int main(void) {
     *shipDiag += new MenuEntry("敵側の反撃：カメラ記録開始（読取のみ）",nullptr,cameraTraceStart);
     *shipDiag += new MenuEntry("通常戦闘：会心時のカメラ記録開始（読取のみ）",nullptr,cameraBaselineStart);
     *shipDiag += new MenuEntry("カメラ記録終了・TXT保存",nullptr,cameraTraceSave);
-    *shipDiag += new MenuEntry("反撃演出：カメラ管理状態をTXT保存（読取のみ）",nullptr,cameraCodeExport);
+    *shipDiag += new MenuEntry("反撃演出：カメラ行列の一致候補をTXT保存（読取のみ）",nullptr,cameraCodeExport);
     cameraTraceRunner=new MenuEntry("カメラ記録処理（操作不要）",cameraTraceRun);
     *shipDiag += cameraTraceRunner;
     *shipDiag += new MenuEntry("自動装填：弾の状態をTXT保存（読取のみ）",nullptr,ammoSnapshot);
