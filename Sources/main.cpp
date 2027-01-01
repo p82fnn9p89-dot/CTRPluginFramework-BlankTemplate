@@ -6468,7 +6468,7 @@ static void upperEyeReport(MenuEntry*){
 }
 
 
-// v0.9.2: one paused, read-only code-pattern export. Does not execute,
+// v0.9.3: one paused, read-only code-pattern export. Does not execute,
 // modify, or hook any game instructions, and has no recurring scan.
 static void cameraWriterWindow(std::string &out,U start,U size,unsigned &unread){
     out+="\nCODE BASE="+hex8(start)+" SIZE="+hex8(size)+" (little endian ARM words)\n";
@@ -6497,7 +6497,7 @@ static void cameraWriterExport(MenuEntry*) {
     }
     std::string path,filename;
     for(unsigned i=0;i<100;++i){
-        char n[48];std::snprintf(n,sizeof(n),"ship_camera_writer_%02u.txt",i);
+        char n[48];std::snprintf(n,sizeof(n),"ship_camera_writer_fixed_%02u.txt",i);
         filename=n;path="/luma/plugins/000400000005C300/"+filename;
         int e=File::Exists(path);if(e==0)break;
         if(e!=1){MessageBox("SDフォルダを確認できません。")();return;}
@@ -6506,9 +6506,10 @@ static void cameraWriterExport(MenuEntry*) {
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
     if(!MessageBox("カメラ座標の設定処理候補を一度だけ読み取ります。\nゲームの値は変更しません。実行しますか？",DialogType::DialogYesNo)())return;
     if(!Process::IsPaused()||!cameraTraceIdle()||!specialBattlePair())return;
-    std::string out="Slime MoriMori 3 JP v0.9.2 - camera writer candidates, read only\n";
+    std::string out="Slime MoriMori 3 JP v0.9.3 - camera writer candidates, read only\n";
     out+="K0=eye stores K1=eye and target stores K2=eye ADD and call/store K3=paired ADD K4=wrapper load/call K5=constructor/camera refs\n";
-    unsigned total[6]={},kept[6]={},pages=0,missing=0,nonexec=0,unread=0;
+    unsigned total[6]={},kept[6]={},pages=0,scanned=0,missing=0,nonexec=0,unread=0;
+    unsigned indexed[6]={};U lastIndex[6]={};bool knownCode=false;
     const unsigned cap[6]={72,48,96,48,64,64};
     U last[6]={};
     std::vector<U> windows;
@@ -6518,7 +6519,11 @@ static void cameraWriterExport(MenuEntry*) {
         if(!Process::IsPaused()){MessageBox("一時停止解除。診断中止。")();return;}
         bool exec=false;
         if(!codeMemory.page(page,reinterpret_cast<uint8_t*>(words),exec)){++missing;continue;}
-        ++pages;if(!exec){++nonexec;continue;}
+        ++pages;if(!exec)++nonexec;
+        // The on-device mapping reports all game code pages as non-executable.
+        // Scan the already range-limited readable image regardless of this bit.
+        ++scanned;
+        if(page==0x0023C000&&words[0x308/4]==0xE2803004)knownCode=true;
         for(unsigned i=0;i<1024;++i){
             U a=page+4*i,w=words[i],flags=ship::cameraWriterPattern(words,1024,i),ref=0;
             if(ship::cameraBranchLink(w)){
@@ -6529,6 +6534,11 @@ static void cameraWriterExport(MenuEntry*) {
             for(unsigned k=0;k<6;++k){
                 if(!(flags&(1u<<k)))continue;
                 ++total[k];
+                // Keep a compact address index even after the code-window cap.
+                if(indexed[k]<2048&&(!lastIndex[k]||a-lastIndex[k]>=0x40)){
+                    lastIndex[k]=a;++indexed[k];
+                    if(kept[k]>=cap[k])out+="INDEX K="+std::to_string(k)+" A="+hex8(a)+" OP="+hex8(w)+"\n";
+                }
                 if(kept[k]>=cap[k]||(last[k]&&a-last[k]<0x40))continue;
                 last[k]=a;++kept[k];
                 out+="HIT K="+std::to_string(k)+" A="+hex8(a)+" OP="+hex8(w)+" REF="+hex8(ref)+"\n";
@@ -6540,7 +6550,7 @@ static void cameraWriterExport(MenuEntry*) {
         }
     }
     for(unsigned k=0;k<6;++k)
-        out+="COUNT K="+std::to_string(k)+" TOTAL="+std::to_string(total[k])+" KEPT="+std::to_string(kept[k])+"\n";
+        out+="COUNT K="+std::to_string(k)+" TOTAL="+std::to_string(total[k])+" KEPT="+std::to_string(kept[k])+" INDEXED="+std::to_string(indexed[k])+"\n";
     std::sort(windows.begin(),windows.end());
     U start=0,stop=0;
     for(U a:windows){
@@ -6553,12 +6563,13 @@ static void cameraWriterExport(MenuEntry*) {
     if(stop)cameraWriterWindow(out,start,stop-start,unread);
     for(U a:{0x0023C000u,0x0023C300u,0x0028BE00u,0x001F2A00u})
         cameraWriterWindow(out,a,0x300,unread);
-    out+="PAGES="+std::to_string(pages)+" NONEXEC="+std::to_string(nonexec)+
+    out+="PAGES="+std::to_string(pages)+" SCANNED="+std::to_string(scanned)+" KNOWN_CODE="+std::to_string(knownCode)+" NONEXEC="+std::to_string(nonexec)+
          " MISSING="+std::to_string(missing)+" UNREAD="+std::to_string(unread)+"\n";
     if(!tableSave(path,out)){MessageBox("TXT保存失敗。")();return;}
     MessageBox("TXT保存成功\n"+filename+"\n座標組の候補："+std::to_string(kept[0])+
                "\n座標・注視点両方："+std::to_string(kept[1])+
-               "\n読取ページ："+std::to_string(pages)+
+               "\n検索済ページ："+std::to_string(scanned)+
+               "\n既知命令："+std::to_string(knownCode)+
                "\n書き込みなし")();
 }
 
@@ -6676,7 +6687,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,2,"Ship Stats JP - test (v0.9.2)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,3,"Ship Stats JP - test (v0.9.3)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
