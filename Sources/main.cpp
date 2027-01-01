@@ -6273,6 +6273,142 @@ static void cameraCodeExport(MenuEntry*){
                std::to_string(matched[1])+"\n読み取りのみ")();
 }
 
+// v0.9.1: one single-word, paused test of the observed upper-camera
+// eye Y. No native function calls, hooks, continuous writes or matrix edits.
+// The native game may immediately overwrite this input; that is a result.
+struct UpperEyeSample {
+    U y,matY;
+};
+struct UpperEyeTrial {
+    bool pending=false,reading=false;
+    U root=0,scene=0,wrapper=0,cam=0,view=0,child=0;
+    U playerModel=0,enemyModel=0,playerInstance=0,enemyInstance=0;
+    U before=0,changed=0,initialMatrix=0,final=0,result=0;
+    U samples=0,overwritten=0,viewMoved=0;
+    uint64_t last=0;
+    UpperEyeSample data[24]={};
+};
+static UpperEyeTrial eyeTrial;
+static MenuEntry *eyeRunner=nullptr;
+static float eyeFloat(U w){float f=0;std::memcpy(&f,&w,4);return f;}
+static U eyeBits(float f){U w=0;std::memcpy(&w,&f,4);return w;}
+static bool upperEyeRead(UpperEyeTrial &a,bool setup,U &y,U &my){
+    U root=0,rb[0x64/4]={},scene[0x38/4]={},w[2]={},cam[0x44/4]={},mat[13]={};
+    U pl[0x5C/4]={},en[0x5C/4]={};
+    if(!specialBattlePair()||!reflectReadGlobal(0x004D5BFC,root)||
+       !ammoRead(root,rb,sizeof(rb))||rb[0]!=0x0042D048||
+       !ammoRead(rb[0x2C/4],scene,sizeof(scene))||scene[0]!=root||
+       !ammoRead(scene[0x2C/4],w,sizeof(w))||w[0]!=0x0042D938||
+       !ammoRead(w[1],cam,sizeof(cam))||cam[0]!=0x00450030||
+       !ammoRead(rb[0x60/4],mat,sizeof(mat))||mat[0]!=0x0042FD14||
+       !ammoRead(ship::SHIP_PLAYER,pl,sizeof(pl))||!ammoRead(ship::SHIP_ENEMY,en,sizeof(en))||
+       pl[0]!=ship::SHIP_NORMAL_TABLE||en[0]!=ship::SHIP_NORMAL_TABLE)return false;
+    if(setup){
+        a.root=root;a.scene=rb[0x2C/4];a.wrapper=scene[0x2C/4];a.cam=w[1];a.view=rb[0x60/4];
+        a.child=cam[0x10/4];a.playerModel=pl[1];a.enemyModel=en[1];
+        a.playerInstance=pl[0x58/4];a.enemyInstance=en[0x58/4];
+    }else if(a.root!=root||a.scene!=rb[0x2C/4]||a.wrapper!=scene[0x2C/4]||
+       a.cam!=w[1]||a.view!=rb[0x60/4]||a.child!=cam[0x10/4]||
+       a.playerModel!=pl[1]||a.enemyModel!=en[1]||
+       a.playerInstance!=pl[0x58/4]||a.enemyInstance!=en[0x58/4])return false;
+    float coords[3]={};
+    for(unsigned j=0;j<3;++j)for(unsigned i=0;i<3;++i)
+        coords[j]-=eyeFloat(mat[1+i*4+j])*eyeFloat(mat[1+i*4+3]);
+    for(unsigned i=0;i<3;++i)
+        if(!std::isfinite(coords[i])||!std::isfinite(eyeFloat(cam[0x2C/4+i]))||
+           (setup&&std::fabs(coords[i]-eyeFloat(cam[0x2C/4+i]))>0.003f))return false;
+    y=cam[0x30/4];my=eyeBits(coords[1]);return true;
+}
+static void upperEyeRun(MenuEntry *e){
+    auto &a=eyeTrial;
+    if(!a.pending||!a.reading){e->Disable();return;}
+    if(Process::IsPaused())return;
+    uint64_t now=svcGetSystemTick();
+    if(a.last&&now-a.last<26800000ULL)return;
+    a.last=now;
+    U y=0,my=0;
+    if(!upperEyeRead(a,false,y,my)){
+        a.reading=false;e->Disable();return;
+    }
+    a.data[a.samples++]={y,my};
+    if(y!=a.changed)++a.overwritten;
+    if(std::fabs(eyeFloat(my)-eyeFloat(a.initialMatrix))>1.0f)++a.viewMoved;
+    if(a.samples>=24){a.reading=false;e->Disable();}
+}
+static void upperEyeStart(MenuEntry*){
+    if(eyeTrial.pending){MessageBox("先に上画面視点試験の状態確認・終了を実行してください。")();return;}
+    if(!eyeRunner||!nameDiagnosticReady(false)||!cameraTraceIdle()||cameraTrace.active||
+       !specialCodeGuard()||!Process::IsPaused()){
+        MessageBox("船バトル中に自動機能と記録を停止してください。")();return;
+    }
+    const U guard[][2]={{0x00450030,0x0034031C},{0x0042D93C,0x001FDF5C},
+       {0x0042FD14,0x0021EB24},{0x0023C320,0xE5801000}};
+    for(const auto &g:guard){U v=0;if(!ship::nativeWord(codeMemory,g[0],v)||v!=g[1]){
+        MessageBox("命令が一致しません。変更なし。")();return;
+    }}
+    UpperEyeTrial a;U y=0,my=0;
+    if(!upperEyeRead(a,true,y,my)||eyeFloat(y)<20.0f||eyeFloat(y)>40.0f||
+       !memory.writable(a.cam+0x30)){
+        MessageBox("上画面視点を確認できません。変更なし。")();return;
+    }
+    if(!MessageBox("上画面カメラの高さだけを一時的に+4にします。\n終了時に変更が残っている場合だけ元に戻します。\nセーブせず、メニューを閉じて3秒後に状態確認・終了を開いてください。\n試しますか？",DialogType::DialogYesNo)())return;
+    U ly=0,lm=0;
+    if(!Process::IsPaused()||!cameraTraceIdle()||!upperEyeRead(a,false,ly,lm)||ly!=y||lm!=my){
+        MessageBox("試験前の状態が変化しました。変更なし。")();return;
+    }
+    a.before=y;a.initialMatrix=my;a.changed=eyeBits(eyeFloat(y)+4.0f);
+    a.pending=true;eyeTrial=a;
+    U check=0;
+    if(!memory.write(a.cam+0x30,a.changed)||!memory.read(a.cam+0x30,check)||check!=a.changed){
+        MessageBox("書き込み確認失敗。状態確認・終了を開いてから、セーブせず再起動してください。")();return;
+    }
+    eyeTrial.reading=true;eyeRunner->Enable();
+    MessageBox("視点試験開始。\nメニューを閉じ、攻撃せず3秒ほど待ち、状態確認・終了を開いてください。")();
+}
+static void upperEyeReport(MenuEntry*){
+    auto &a=eyeTrial;
+    if(!a.pending){MessageBox("上画面視点試験は未開始です。")();return;}
+    if(!Process::IsPaused()){MessageBox("メニューを開いた停止中に実行してください。")();return;}
+    a.reading=false;if(eyeRunner)eyeRunner->Disable();
+    U y=0,my=0;
+    if(upperEyeRead(a,false,y,my)){
+        a.final=y;
+        if(y==a.changed){
+            U check=0;
+            a.result=(memory.write(a.cam+0x30,a.before)&&memory.read(a.cam+0x30,check)&&
+                check==a.before)?3:5;
+        }else a.result=4; // the native game already replaced the test value
+    }else a.result=5; // owner changed: never write to a stale address
+    a.pending=false;
+    std::string filename,path;
+    for(unsigned i=0;i<100;++i){
+        char n[48];std::snprintf(n,sizeof(n),"ship_camera_height_%02u.txt",i);
+        filename=n;path="/luma/plugins/000400000005C300/"+filename;
+        int e=File::Exists(path);if(e==0)break;
+        if(e!=1){path.clear();break;}path.clear();
+    }
+    std::string out="Slime MoriMori 3 JP v0.9.1 - single-word eye Y test\n";
+    out+="CAM="+hex8(a.cam)+" BEFORE="+hex8(a.before)+" APPLIED="+hex8(a.changed)+
+        " MATRIX_INITIAL="+hex8(a.initialMatrix)+" FINAL="+hex8(a.final)+" RESULT="+std::to_string(a.result)+
+        " SAMPLES="+std::to_string(a.samples)+" OVERWRITTEN="+std::to_string(a.overwritten)+
+        " VIEW_MOVED="+std::to_string(a.viewMoved)+"\n";
+    for(unsigned i=0;i<a.samples;++i)
+        out+="SAMPLE "+std::to_string(i)+" Y="+hex8(a.data[i].y)+" MATRIX_Y="+hex8(a.data[i].matY)+"\n";
+    // Capture the known scene constructor and nearby routines once, for
+    // further native setter identification if the test value is overwritten.
+    unsigned unread=0;
+    specialCodeWindow(out,0x00169B00,0xC00,unread);
+    out+="UNREAD="+std::to_string(unread)+"\n";
+    bool saved=!path.empty()&&tableSave(path,out);
+    MessageBox("上画面視点の試験：状態 "+std::to_string(a.result)+
+       "\n記録数："+std::to_string(a.samples)+
+       "\nゲーム側の再設定："+std::to_string(a.overwritten)+
+       "\n行列の高さ変化："+std::to_string(a.viewMoved)+
+       "\n状態3=復元済 / 4=再設定済 / 5=要再起動"+
+       (saved?"\nTXT保存："+filename:"\nTXT保存失敗")+
+       "\nセーブせず再起動してください。")();
+}
+
 static std::string hex16(uint16_t v) {
     char buf[8]; std::snprintf(buf,sizeof(buf),"%04X",unsigned(v)); return std::string(buf);
 }
@@ -6387,7 +6523,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,0,"Ship Stats JP - test (v0.9.0)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,1,"Ship Stats JP - test (v0.9.1)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -6431,6 +6567,10 @@ int main(void) {
     *shipDiag += new MenuEntry("通常戦闘：会心時のカメラ記録開始（読取のみ）",nullptr,cameraBaselineStart);
     *shipDiag += new MenuEntry("カメラ記録終了・TXT保存",nullptr,cameraTraceSave);
     *shipDiag += new MenuEntry("反撃演出：カメラ本体と制御処理をTXT保存（読取のみ）",nullptr,cameraCodeExport);
+    *shipDiag += new MenuEntry("上画面視点：高さ変更を1回試す（実験）",nullptr,upperEyeStart);
+    *shipDiag += new MenuEntry("上画面視点：状態確認・終了",nullptr,upperEyeReport);
+    eyeRunner=new MenuEntry("上画面視点記録処理（操作不要）",upperEyeRun);
+    *shipDiag += eyeRunner;
     cameraTraceRunner=new MenuEntry("カメラ記録処理（操作不要）",cameraTraceRun);
     *shipDiag += cameraTraceRunner;
     *shipDiag += new MenuEntry("自動装填：弾の状態をTXT保存（読取のみ）",nullptr,ammoSnapshot);
@@ -6525,6 +6665,8 @@ int main(void) {
     ammoTraceStop();
     ammoBoostStop();
     cameraTraceStop(4);
+    if(eyeRunner)eyeRunner->Disable();
+    eyeRunner=nullptr;
     delete m;
     cameraTraceRunner=nullptr;
     specialAutoRunner=nullptr;
