@@ -7382,7 +7382,7 @@ static void seaCutDispatchExport(MenuEntry*) {
 }
 
 
-// v0.9.42: v0.9.14's native camera invocation has been removed.
+// v0.9.43: v0.9.14's native camera invocation has been removed.
 // Inspect the faulting instructions and resource records while paused.
 // No game writes, native invocations, hooks, or background scans.
 
@@ -7704,7 +7704,7 @@ static void eruptionReport(MenuEntry*){
     if(eruptionTrialActive){MessageBox("試験中。メニューを閉じて待ってください。")();return;}
     bool ok=eruptionOwner?smokeRestore():true;
     bool timingOK=timingRestore();
-    std::string out="v0.9.42\nSTATUS="+std::to_string(eruptionStatus)+" PHASE="+std::to_string(eruptionPhase)+" TICKS="+std::to_string(eruptionTicks)+
+    std::string out="v0.9.43\nSTATUS="+std::to_string(eruptionStatus)+" PHASE="+std::to_string(eruptionPhase)+" TICKS="+std::to_string(eruptionTicks)+
         "\nFAIL="+std::to_string(eruptionFail)+" ACTUAL="+hex8(eruptionActual)+" EXPECTED="+hex8(eruptionExpected)+
         "\nOWNER="+hex8(eruptionOwner)+" CAM="+hex8(eruptionCam)+" BIND="+hex8(eruptionBind)+"\nNORMAL="+hex8(eruptionNormal)+" ANIM="+hex8(eruptionAnim)+"\nHOOK_RESTORED="+std::to_string(ok)+"\n";
     out+="MIRROR="+std::to_string(eruptionMirror)+" WRITES="+std::to_string(mirrorCount)+" VERIFIED="+std::to_string(mirrorVerified)+" SKIPPED="+std::to_string(mirrorSkipped)+" PENDING="+std::to_string(mirrorPending)+"\n";
@@ -7740,28 +7740,31 @@ static void eruptionReport(MenuEntry*){
 // Read-only ARM instruction candidates; register identity and execution order are not inferred.
 static void eruptionTimingExport(MenuEntry*){
     if(!Process::IsPaused()||!specialCodeGuard()||!cameraTraceIdle()||eruptionTrialActive||timingPatched){MessageBox("戦闘中に他の試験を終了して実行してください。")();return;}
-    std::string out="v0.9.42 INDIRECT UPDATE (read only)\n";
-    unsigned unread=0;
-    std::vector<U> targets;
-    auto add=[&](U fn){if(fn>=0x00100000&&fn<=0x003F6E00&&!(fn&3)&&targets.size()<16&&std::find(targets.begin(),targets.end(),fn)==targets.end())targets.push_back(fn);};
-    auto slot=[&](U vt,U off){U fn=0;if(vt>=0x00400000&&vt<0x004D0000&&!(vt&3)&&ship::nativeWord(codeMemory,vt+off,fn)){out+="SLOT VT="+hex8(vt)+" OFF="+hex8(off)+" FN="+hex8(fn)+"\n";add(fn);}};
-    auto inspect=[&](const char *name,U obj){
-        U vt=0,list=0,begin=0,end=0;
-        out+=std::string("OBJECT ")+name+" PTR="+hex8(obj)+"\n";
-        if(!smokeRead(obj,vt)||(vt!=0x0044ED64&&vt!=0x0044E600))return;
-        slot(vt,0x20);slot(vt,0x28);
-        if(!smokeRead(obj+0x130,list)||!smokeRead(list+8,begin)||!smokeRead(list+12,end)||end<begin||end-begin>64||((end-begin)&3))return;
-        out+="LIST="+hex8(list)+" BEGIN="+hex8(begin)+" END="+hex8(end)+"\n";
-        for(U at=begin;at<end;at+=4){U item=0,iv=0;if(smokeRead(at,item)&&smokeRead(item,iv)){out+="ITEM="+hex8(item)+" VT="+hex8(iv)+"\n";slot(iv,0);}}
-    };
-    U owner=0,cam=0,child=0,root=0,scene=0,wrapper=0,other=0;
-    if(reflectReadGlobal(0x004D5BA8,owner)&&smokeRead(owner+0x1C,cam)&&smokeRead(cam+0x10,child))inspect("ERUPTION_CHILD",child);
-    if(reflectReadGlobal(0x004D5BFC,root)&&smokeRead(root+0x2C,scene)&&smokeRead(scene+0x2C,wrapper)&&smokeRead(wrapper+4,other)&&smokeRead(other+0x10,child))inspect("SCENE_CHILD",child);
-    slot(0x0044ED64,0x28);slot(0x0044E600,0x28);
-    cameraWriterWindow(out,0x002FF4B0,0x78,unread);
-    for(U fn:targets)cameraWriterWindow(out,fn,0x100,unread);
-    out+="UNREAD="+std::to_string(unread)+" TARGETS="+std::to_string(targets.size())+"\n";
-    for(U i=0;i<100;++i){char n[64];std::snprintf(n,sizeof(n),"ship_camera_indirect_%02u.txt",i);std::string path=std::string("/luma/plugins/000400000005C300/")+n;int e=File::Exists(path);if(e==1)continue;if(e!=0)break;
+    U owner=0,begin=0,end=0;
+    if(!reflectReadGlobal(0x004D5BA8,owner)||!smokeRead(owner+12,begin)||!smokeRead(owner+16,end)||end<begin||end-begin!=24){MessageBox("演出データ未確認。変更なし。")();return;}
+    std::string out="v0.9.43 CANM RESOURCE (read only)\n";
+    U found=0,unread=0;
+    for(U i=0;i<2;++i){
+        U rec=0,data=0,size=0,tag=0,rel=0;
+        if(!smokeRead(begin+12*i,rec)||!smokeRead(rec+0x24,data)||!smokeRead(data,tag)||tag!=0x58464743||!smokeRead(data+12,size)||size<0x100||size>0x100000||!smokeRead(data+0x80,rel))continue;
+        uint64_t limit=uint64_t(data)+size;
+        out+="RESOURCE="+std::to_string(i)+" BASE="+hex8(data)+" SIZE="+hex8(size)+" DICT_REL="+hex8(rel)+"\n";
+        const char *names[]={"Normal","eruption"};
+        for(const char *name:names){
+            U anim=0;if(!eruptionFind(owner,i,name,anim))continue;
+            ++found;out+=std::string("ANIMATION=")+name+" PTR="+hex8(anim)+" OFFSET="+hex8(anim-data)+"\n";
+            // Bounded raw words; relative-pointer candidates are not asserted to be tracks.
+            for(U off=0;off<0x200&&uint64_t(anim)+off+4<=limit;off+=4){
+                U w=0; if(!smokeRead(anim+off,w)){++unread;continue;}
+                out+=hex8(off)+": "+hex8(w);
+                int64_t target=int64_t(anim)+off+int32_t(w);
+                if(w&&target>=data&&target+4<=int64_t(limit)&&!(target&3))out+=" REL_CANDIDATE="+hex8(U(target)-data);
+                out+="\n";
+            }
+        }
+    }
+    out+="FOUND="+std::to_string(found)+" UNREAD="+std::to_string(unread)+"\n";
+    for(U i=0;i<100;++i){char n[64];std::snprintf(n,sizeof(n),"ship_camera_animation_%02u.txt",i);std::string path=std::string("/luma/plugins/000400000005C300/")+n;int e=File::Exists(path);if(e==1)continue;if(e!=0)break;
         if(tableSave(path,out)){MessageBox(std::string("TXT保存成功\n")+n)();return;}break;}
     MessageBox("TXT保存失敗")();
 }
@@ -7787,7 +7790,7 @@ static void seaCutFaultExport(MenuEntry*) {
         path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.9.42 - camera fault investigation, read only\n";
+    std::string out="Slime MoriMori 3 JP v0.9.43 - camera fault investigation, read only\n";
     out+="PREVIOUS_FAULT_PC=002FA6C0 LR=00295E20 FAR=00000014\n";
     out+="OWNER="+hex8(owner)+" STATE="+hex8(o[9])+" CAM="+hex8(o[7])+
         " SECOND="+hex8(o[8])+" RECORD_BEGIN="+hex8(o[3])+" END="+hex8(o[4])+"\n";
@@ -7944,7 +7947,7 @@ static void seaCutFaultExport(MenuEntry*) {
             }
         }
     }
-    // v0.9.42: inspect the live Normal binding and its paired controllers.
+    // v0.9.43: inspect the live Normal binding and its paired controllers.
     // These are candidate argument objects, not a validated native ABI.
     // No invocation, patch, or game-memory write is performed.
     out+="\nARGUMENT_CANDIDATES_READ_ONLY\n";
@@ -8307,7 +8310,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,42,"Ship Stats JP - test (v0.9.42)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,43,"Ship Stats JP - test (v0.9.43)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -8357,7 +8360,7 @@ int main(void) {
     *shipDiag += new MenuEntry("上画面視点：参照元をTXT保存（読取のみ）",nullptr,cameraOwnerExport);
     *shipDiag += new MenuEntry("視点：全カメラをTXT保存（読取のみ）",nullptr,cameraAllExport);
     *shipDiag += new MenuEntry("反撃演出：軽量カメラ追跡試験（実験）",nullptr,eruptionStart);
-    *shipDiag += new MenuEntry("反撃演出：間接更新先をTXT保存（読取のみ）",nullptr,eruptionTimingExport);
+    *shipDiag += new MenuEntry("反撃演出：元アニメーションをTXT保存（読取のみ）",nullptr,eruptionTimingExport);
     *shipDiag += new MenuEntry("反撃演出：再生試験の状態確認・終了",nullptr,eruptionReport);
     *shipDiag += new MenuEntry("反撃演出：再生前チェックをTXT保存（読取のみ）",nullptr,seaCutFaultExport);
     *shipDiag += new MenuEntry("反撃演出：カメラ切替処理をTXT保存（読取のみ）",nullptr,seaCutDispatchExport);
