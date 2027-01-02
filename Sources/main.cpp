@@ -7382,7 +7382,7 @@ static void seaCutDispatchExport(MenuEntry*) {
 }
 
 
-// v0.9.24: v0.9.14's native camera invocation has been removed.
+// v0.9.25: v0.9.14's native camera invocation has been removed.
 // Inspect the faulting instructions and resource records while paused.
 // No game writes, native invocations, hooks, or background scans.
 
@@ -7433,7 +7433,8 @@ static void eruptionStart(MenuEntry*){
     check(cameraTraceIdle()&&!cameraTrace.active&&!eyeTrial.pending,"他の試験停止");
     check(specialCodeGuard(),"日本版コード");
     check(specialBattlePair(),"戦闘データ");
-    check(ship::eq(memory,ship::SHIP_PLAYER,ship::SHIP_SPECIAL_TABLE),"敵専用船判定");
+    check(ship::eq(memory,ship::SHIP_PLAYER,ship::SHIP_NORMAL_TABLE)&&
+          ship::eq(memory,ship::SHIP_PARTS,ship::SPECIAL_PARTS),"味方敵専用船ID判定");
     bool own=check(reflectReadGlobal(0x004D5BA8,owner)&&smokeRead(owner,vt)&&vt==0x00423624,"カメラ管理先");
     bool camera=check(own&&smokeRead(owner+0x1C,cam)&&smokeRead(cam,vt)&&vt==0x00450030,"カメラ本体");
     bool binding=check(camera&&smokeRead(cam+0x64,bind)&&smokeRead(bind,vt)&&vt==0x00450204,"制御参照");
@@ -7445,6 +7446,10 @@ static void eruptionStart(MenuEntry*){
     U manager=0,controller=0;
     check(binding&&smokeRead(bind+8,manager)&&smokeRead(manager,vt)&&vt==0x0044FF24,"制御管理先");
     if(manager)smokeRead(manager+0x10,controller);
+    U playerClass=0,parts=0;
+    memory.read(ship::SHIP_PLAYER,playerClass);
+    memory.read(ship::SHIP_PARTS,parts);
+    report+="\n船クラス="+hex8(playerClass)+"\n装備ID="+hex8(parts);
     report+="\n管理先="+hex8(manager)+"\n候補="+hex8(controller)+"\n読み取りのみ・再生なし";
     MessageBox reportBox(report);
     reportBox();
@@ -7475,7 +7480,7 @@ static void seaCutFaultExport(MenuEntry*) {
         path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.9.24 - camera fault investigation, read only\n";
+    std::string out="Slime MoriMori 3 JP v0.9.25 - camera fault investigation, read only\n";
     out+="PREVIOUS_FAULT_PC=002FA6C0 LR=00295E20 FAR=00000014\n";
     out+="OWNER="+hex8(owner)+" STATE="+hex8(o[9])+" CAM="+hex8(o[7])+
         " SECOND="+hex8(o[8])+" RECORD_BEGIN="+hex8(o[3])+" END="+hex8(o[4])+"\n";
@@ -7632,7 +7637,7 @@ static void seaCutFaultExport(MenuEntry*) {
             }
         }
     }
-    // v0.9.24: inspect the live Normal binding and its paired controllers.
+    // v0.9.25: inspect the live Normal binding and its paired controllers.
     // These are candidate argument objects, not a validated native ABI.
     // No invocation, patch, or game-memory write is performed.
     out+="\nARGUMENT_CANDIDATES_READ_ONLY\n";
@@ -7995,7 +8000,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,24,"Ship Stats JP - test (v0.9.24)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,25,"Ship Stats JP - test (v0.9.25)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
