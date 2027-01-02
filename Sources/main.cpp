@@ -7382,7 +7382,7 @@ static void seaCutDispatchExport(MenuEntry*) {
 }
 
 
-// v0.9.23: v0.9.14's native camera invocation has been removed.
+// v0.9.24: v0.9.14's native camera invocation has been removed.
 // Inspect the faulting instructions and resource records while paused.
 // No game writes, native invocations, hooks, or background scans.
 
@@ -7446,7 +7446,8 @@ static void eruptionStart(MenuEntry*){
     check(binding&&smokeRead(bind+8,manager)&&smokeRead(manager,vt)&&vt==0x0044FF24,"制御管理先");
     if(manager)smokeRead(manager+0x10,controller);
     report+="\n管理先="+hex8(manager)+"\n候補="+hex8(controller)+"\n読み取りのみ・再生なし";
-    MessageBox(report)();
+    MessageBox reportBox(report);
+    reportBox();
 }
 static void eruptionReport(MenuEntry*){
     if(eruptionTrialActive){MessageBox("試験中。メニューを閉じて待ってください。")();return;}
@@ -7474,7 +7475,7 @@ static void seaCutFaultExport(MenuEntry*) {
         path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.9.23 - camera fault investigation, read only\n";
+    std::string out="Slime MoriMori 3 JP v0.9.24 - camera fault investigation, read only\n";
     out+="PREVIOUS_FAULT_PC=002FA6C0 LR=00295E20 FAR=00000014\n";
     out+="OWNER="+hex8(owner)+" STATE="+hex8(o[9])+" CAM="+hex8(o[7])+
         " SECOND="+hex8(o[8])+" RECORD_BEGIN="+hex8(o[3])+" END="+hex8(o[4])+"\n";
@@ -7631,7 +7632,7 @@ static void seaCutFaultExport(MenuEntry*) {
             }
         }
     }
-    // v0.9.23: inspect the live Normal binding and its paired controllers.
+    // v0.9.24: inspect the live Normal binding and its paired controllers.
     // These are candidate argument objects, not a validated native ABI.
     // No invocation, patch, or game-memory write is performed.
     out+="\nARGUMENT_CANDIDATES_READ_ONLY\n";
@@ -7994,7 +7995,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,23,"Ship Stats JP - test (v0.9.23)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,24,"Ship Stats JP - test (v0.9.24)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
