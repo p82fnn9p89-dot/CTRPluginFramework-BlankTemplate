@@ -7382,7 +7382,7 @@ static void seaCutDispatchExport(MenuEntry*) {
 }
 
 
-// v0.9.25: v0.9.14's native camera invocation has been removed.
+// v0.9.26: v0.9.14's native camera invocation has been removed.
 // Inspect the faulting instructions and resource records while paused.
 // No game writes, native invocations, hooks, or background scans.
 
@@ -7407,12 +7407,26 @@ static bool eruptionFind(U owner,U index,const std::string &wanted,U &result){
         if(done&&name==wanted&&smokeRead(U(a),tag)&&tag==0x4D4E4143){result=U(a);return true;}
     }return false;
 }
+// Validate the actual controller vector, not manager+0x10.
+static bool eruptionControllers(U bind,U normal,U anim,bool running){
+    U manager=0,vt=0,begin=0,end=0,index=0;
+    if(!smokeRead(bind+8,manager)||!smokeRead(manager,vt)||vt!=0x0044FF24||
+       !smokeRead(manager+0x24,begin)||!smokeRead(manager+0x28,end)||
+       end<begin||end-begin!=8||!smokeRead(manager+0x64,index)||index>=2)return false;
+    for(U i=0;i<2;++i){
+        U p=0,fn=0,stored=0;
+        if(!smokeRead(begin+4*i,p)||!smokeRead(p,vt)||vt!=0x0044E688||
+           !ship::nativeWord(codeMemory,vt+0x24,fn)||fn!=0x002FA69C||
+           !smokeRead(p+0x54,stored)||(stored!=normal&&(!running||stored!=anim)))return false;
+    }
+    return true;
+}
 static bool eruptionLive(){
     U owner=0,cam=0,bind=0,vt=0,normal=0,anim=0,state=0;
-    return specialBattlePair()&&reflectReadGlobal(0x004D5BA8,owner)&&owner==eruptionOwner&&
+    return specialBattlePair()&&ship::eq(memory,ship::SHIP_PLAYER,ship::SHIP_NORMAL_TABLE)&&ship::eq(memory,ship::SHIP_PARTS,ship::SPECIAL_PARTS)&&reflectReadGlobal(0x004D5BA8,owner)&&owner==eruptionOwner&&
       smokeRead(owner+0x24,state)&&state==0&&smokeRead(owner+0x1C,cam)&&cam==eruptionCam&&
       smokeRead(cam+0x64,bind)&&bind==eruptionBind&&smokeRead(bind,vt)&&vt==0x00450204&&
-      eruptionFind(owner,0,"Normal",normal)&&normal==eruptionNormal&&eruptionFind(owner,1,"eruption",anim)&&anim==eruptionAnim;
+      eruptionFind(owner,0,"Normal",normal)&&normal==eruptionNormal&&eruptionFind(owner,1,"eruption",anim)&&anim==eruptionAnim&&eruptionControllers(bind,normal,anim,eruptionTicks!=0);
 }
 static void eruptionTick(){
     if(!eruptionLive()){eruptionTrialActive=false;eruptionStatus=3;return;}
@@ -7427,8 +7441,8 @@ static void eruptionTick(){
 }
 static void eruptionStart(MenuEntry*){
     U owner=0,cam=0,bind=0,vt=0,anim=0,normal=0,duration=0,tracks=0,w=0;
-    std::string report;
-    auto check=[&](bool ok,const char *label){report+=std::string(ok?"OK: ":"NG: ")+label+"\n";return ok;};
+    std::string report; bool all=true;
+    auto check=[&](bool ok,const char *label){all=all&&ok;report+=std::string(ok?"OK: ":"NG: ")+label+"\n";return ok;};
     check(Process::IsPaused(),"一時停止");
     check(cameraTraceIdle()&&!cameraTrace.active&&!eyeTrial.pending,"他の試験停止");
     check(specialCodeGuard(),"日本版コード");
@@ -7445,14 +7459,23 @@ static void eruptionStart(MenuEntry*){
     check(reflectReadGlobal(SMOKE_SLOT,w)&&w==SMOKE_ORIGINAL,"フック未使用");
     U manager=0,controller=0;
     check(binding&&smokeRead(bind+8,manager)&&smokeRead(manager,vt)&&vt==0x0044FF24,"制御管理先");
-    if(manager)smokeRead(manager+0x10,controller);
+    if(manager){U begin=0;if(smokeRead(manager+0x24,begin))smokeRead(begin,controller);}
+    check(binding&&normal&&anim&&eruptionControllers(bind,normal,anim,false),"実再生先");
     U playerClass=0,parts=0;
     memory.read(ship::SHIP_PLAYER,playerClass);
     memory.read(ship::SHIP_PARTS,parts);
     report+="\n船クラス="+hex8(playerClass)+"\n装備ID="+hex8(parts);
-    report+="\n管理先="+hex8(manager)+"\n候補="+hex8(controller)+"\n読み取りのみ・再生なし";
+    report+="\n管理先="+hex8(manager)+"\n候補="+hex8(controller)+"\n再生前確認";
     MessageBox reportBox(report);
     reportBox();
+    if(!all)return;
+    eruptionOwner=owner;eruptionCam=cam;eruptionBind=bind;eruptionAnim=anim;eruptionNormal=normal;
+    eruptionTicks=0;eruptionStatus=0;
+    if(!eruptionLive()||!MessageBox("実験的な再生です。クラッシュの可能性があります。セーブせず試しますか？",DialogType::DialogYesNo)()||!eruptionLive())return;
+    eruptionTrialActive=true;smoke.state=4;smoke.patched=true;
+    if(!Process::Patch(SMOKE_SLOT,smokeCallback())||!reflectReadGlobal(SMOKE_SLOT,w)||w!=smokeCallback()){
+        eruptionTrialActive=false;smokeRestore();MessageBox("準備失敗。再起動してください。")();return;}
+    MessageBox("再生試験待ち。メニューを閉じて10秒待ってください。")();
 }
 static void eruptionReport(MenuEntry*){
     if(eruptionTrialActive){MessageBox("試験中。メニューを閉じて待ってください。")();return;}
@@ -7480,7 +7503,7 @@ static void seaCutFaultExport(MenuEntry*) {
         path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.9.25 - camera fault investigation, read only\n";
+    std::string out="Slime MoriMori 3 JP v0.9.26 - camera fault investigation, read only\n";
     out+="PREVIOUS_FAULT_PC=002FA6C0 LR=00295E20 FAR=00000014\n";
     out+="OWNER="+hex8(owner)+" STATE="+hex8(o[9])+" CAM="+hex8(o[7])+
         " SECOND="+hex8(o[8])+" RECORD_BEGIN="+hex8(o[3])+" END="+hex8(o[4])+"\n";
@@ -7637,7 +7660,7 @@ static void seaCutFaultExport(MenuEntry*) {
             }
         }
     }
-    // v0.9.25: inspect the live Normal binding and its paired controllers.
+    // v0.9.26: inspect the live Normal binding and its paired controllers.
     // These are candidate argument objects, not a validated native ABI.
     // No invocation, patch, or game-memory write is performed.
     out+="\nARGUMENT_CANDIDATES_READ_ONLY\n";
@@ -8000,7 +8023,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,25,"Ship Stats JP - test (v0.9.25)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,26,"Ship Stats JP - test (v0.9.26)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -8049,7 +8072,7 @@ int main(void) {
     *shipDiag += new MenuEntry("上画面視点：戦闘カメラ制御をTXT保存（読取のみ）",nullptr,cameraControlExport);
     *shipDiag += new MenuEntry("上画面視点：参照元をTXT保存（読取のみ）",nullptr,cameraOwnerExport);
     *shipDiag += new MenuEntry("視点：全カメラをTXT保存（読取のみ）",nullptr,cameraAllExport);
-    *shipDiag += new MenuEntry("反撃演出：再生条件の個別確認",nullptr,eruptionStart);
+    *shipDiag += new MenuEntry("反撃演出：手動再生試験（実験）",nullptr,eruptionStart);
     *shipDiag += new MenuEntry("反撃演出：再生試験の状態確認・終了",nullptr,eruptionReport);
     *shipDiag += new MenuEntry("反撃演出：再生前チェックをTXT保存（読取のみ）",nullptr,seaCutFaultExport);
     *shipDiag += new MenuEntry("反撃演出：カメラ切替処理をTXT保存（読取のみ）",nullptr,seaCutDispatchExport);
