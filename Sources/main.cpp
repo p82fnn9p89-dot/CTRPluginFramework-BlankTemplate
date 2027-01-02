@@ -7382,7 +7382,7 @@ static void seaCutDispatchExport(MenuEntry*) {
 }
 
 
-// v0.9.30: v0.9.14's native camera invocation has been removed.
+// v0.9.31: v0.9.14's native camera invocation has been removed.
 // Inspect the faulting instructions and resource records while paused.
 // No game writes, native invocations, hooks, or background scans.
 
@@ -7471,6 +7471,36 @@ static void eruptionCapture(U tick,U phase){
         p.view=v;for(U i=0;i<13;++i)if(smokeRead(v+4*i,p.m[i]))p.mmask|=1u<<i;
     }
 }
+static bool eruptionMirror=false;
+static U mirrorChild=0,mirrorRaw=0,mirrorWritten=0,mirrorCount=0,mirrorSkipped=0;
+static bool mirrorPending=false;
+static bool mirrorRestore(){
+    if(!mirrorPending)return true;
+    U child=0,vt=0;
+    if(!smokeRead(eruptionCam+0x10,child)||child!=mirrorChild||!smokeRead(child,vt)||vt!=0x0044ED64)return false;
+    const U offsets[]={0x58,0x98,0xC8};
+    bool ok=true;
+    for(U off:offsets){U v=0;if(!memory.read(child+off,v)){ok=false;continue;}
+        if(v==mirrorWritten&&!memory.write(child+off,mirrorRaw))ok=false;
+    }
+    if(ok)mirrorPending=false;
+    return ok;
+}
+static bool mirrorStep(){
+    U child=0,vt=0,x=0,b=0,c=0;
+    if(!smokeRead(eruptionCam+0x10,child)||!smokeRead(child,vt)||vt!=0x0044ED64||
+       (mirrorChild&&child!=mirrorChild))return eruptionBad(201,child,mirrorChild);
+    if(!memory.read(child+0x58,x)||!memory.read(child+0x98,b)||!memory.read(child+0xC8,c))return eruptionBad(202,child);
+    if(x!=b||x!=c){++mirrorSkipped;return true;}
+    if(mirrorPending&&x==mirrorWritten){++mirrorSkipped;return true;}
+    float f=0;std::memcpy(&f,&x,4);
+    if(!std::isfinite(f)||std::fabs(f)>200.0f)return eruptionBad(203,x);
+    const U offsets[]={0x58,0x98,0xC8};
+    for(U off:offsets)if(!memory.writable(child+off))return eruptionBad(204,child+off);
+    mirrorChild=child;mirrorRaw=x;mirrorWritten=x^0x80000000u;mirrorPending=true;
+    for(U off:offsets)if(!memory.write(child+off,mirrorWritten)){mirrorRestore();return eruptionBad(205,child+off);}
+    ++mirrorCount;return true;
+}
 static void eruptionTick(){
     if(!eruptionLive()){eruptionTrialActive=false;eruptionStatus=3;return;}
     using Dispatch=void(*)(void*,U,const void*,U);
@@ -7481,12 +7511,21 @@ static void eruptionTick(){
         eruptionPhase=2;eruptionCapture(1,2);
     }else if(++eruptionTicks>=250){
         eruptionCapture(250,2);
+        if(eruptionMirror&&!mirrorRestore()){eruptionBad(206);eruptionTrialActive=false;eruptionStatus=3;return;}
         eruptionTrialActive=false;eruptionStatus=2;eruptionPhase=3;
         reinterpret_cast<Dispatch>(uintptr_t(0x00295D68))(reinterpret_cast<void*>(uintptr_t(eruptionBind)),0,reinterpret_cast<const void*>(uintptr_t(eruptionNormal)),0);
         eruptionPhase=4;eruptionCapture(250,4);
-    }else if(eruptionTicks%10==0){eruptionCapture(eruptionTicks,2);}
+    }else {
+        if(eruptionTicks%10==0)eruptionCapture(eruptionTicks,2);
+        if(eruptionMirror&&!mirrorStep()){
+            mirrorRestore();eruptionTrialActive=false;eruptionStatus=3;eruptionPhase=3;
+            reinterpret_cast<Dispatch>(uintptr_t(0x00295D68))(reinterpret_cast<void*>(uintptr_t(eruptionBind)),0,reinterpret_cast<const void*>(uintptr_t(eruptionNormal)),0);
+            eruptionPhase=4;
+        }
+    }
 }
-static void eruptionStart(MenuEntry*){
+static void eruptionStartMode(bool mirror){
+    if(mirrorPending){MessageBox("前回の反転試験が未復帰です。ゲームを再起動してください。")();return;}
     U owner=0,cam=0,bind=0,vt=0,anim=0,normal=0,duration=0,tracks=0,w=0;
     std::string report; bool all=true;
     auto check=[&](bool ok,const char *label){all=all&&ok;report+=std::string(ok?"OK: ":"NG: ")+label+"\n";return ok;};
@@ -7517,6 +7556,7 @@ static void eruptionStart(MenuEntry*){
     reportBox();
     if(!all)return;
     eruptionOwner=owner;eruptionCam=cam;eruptionBind=bind;eruptionAnim=anim;eruptionNormal=normal;
+    eruptionMirror=mirror;mirrorChild=mirrorRaw=mirrorWritten=mirrorCount=mirrorSkipped=0;mirrorPending=false;
     eruptionPoseCount=0;eruptionTicks=0;eruptionStatus=0;eruptionFail=eruptionActual=eruptionExpected=eruptionPhase=0;
     if(!eruptionLive()||!MessageBox("実験的な再生です。クラッシュの可能性があります。セーブせず試しますか？",DialogType::DialogYesNo)()||!eruptionLive())return;
     eruptionTrialActive=true;smoke.state=4;smoke.patched=true;
@@ -7524,12 +7564,15 @@ static void eruptionStart(MenuEntry*){
         eruptionTrialActive=false;smokeRestore();MessageBox("準備失敗。再起動してください。")();return;}
     MessageBox("再生試験待ち。メニューを閉じて10秒待ってください。")();
 }
+static void eruptionStart(MenuEntry*){eruptionStartMode(false);}
+static void eruptionMirrorStart(MenuEntry*){eruptionStartMode(true);}
 static void eruptionReport(MenuEntry*){
     if(eruptionTrialActive){MessageBox("試験中。メニューを閉じて待ってください。")();return;}
     bool ok=eruptionOwner?smokeRestore():true;
-    std::string out="v0.9.30\nSTATUS="+std::to_string(eruptionStatus)+" PHASE="+std::to_string(eruptionPhase)+" TICKS="+std::to_string(eruptionTicks)+
+    std::string out="v0.9.31\nSTATUS="+std::to_string(eruptionStatus)+" PHASE="+std::to_string(eruptionPhase)+" TICKS="+std::to_string(eruptionTicks)+
         "\nFAIL="+std::to_string(eruptionFail)+" ACTUAL="+hex8(eruptionActual)+" EXPECTED="+hex8(eruptionExpected)+
         "\nOWNER="+hex8(eruptionOwner)+" CAM="+hex8(eruptionCam)+" BIND="+hex8(eruptionBind)+"\nNORMAL="+hex8(eruptionNormal)+" ANIM="+hex8(eruptionAnim)+"\nHOOK_RESTORED="+std::to_string(ok)+"\n";
+    out+="MIRROR="+std::to_string(eruptionMirror)+" WRITES="+std::to_string(mirrorCount)+" SKIPPED="+std::to_string(mirrorSkipped)+" PENDING="+std::to_string(mirrorPending)+"\n";
     std::string poseOut="POSE_COUNT="+std::to_string(eruptionPoseCount)+"\n";
     for(U j=0;j<eruptionPoseCount;++j){
         const EruptionPose &p=eruptionPoses[j];
@@ -7574,7 +7617,7 @@ static void seaCutFaultExport(MenuEntry*) {
         path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.9.30 - camera fault investigation, read only\n";
+    std::string out="Slime MoriMori 3 JP v0.9.31 - camera fault investigation, read only\n";
     out+="PREVIOUS_FAULT_PC=002FA6C0 LR=00295E20 FAR=00000014\n";
     out+="OWNER="+hex8(owner)+" STATE="+hex8(o[9])+" CAM="+hex8(o[7])+
         " SECOND="+hex8(o[8])+" RECORD_BEGIN="+hex8(o[3])+" END="+hex8(o[4])+"\n";
@@ -7731,7 +7774,7 @@ static void seaCutFaultExport(MenuEntry*) {
             }
         }
     }
-    // v0.9.30: inspect the live Normal binding and its paired controllers.
+    // v0.9.31: inspect the live Normal binding and its paired controllers.
     // These are candidate argument objects, not a validated native ABI.
     // No invocation, patch, or game-memory write is performed.
     out+="\nARGUMENT_CANDIDATES_READ_ONLY\n";
@@ -8094,7 +8137,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,30,"Ship Stats JP - test (v0.9.30)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,31,"Ship Stats JP - test (v0.9.31)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -8144,6 +8187,7 @@ int main(void) {
     *shipDiag += new MenuEntry("上画面視点：参照元をTXT保存（読取のみ）",nullptr,cameraOwnerExport);
     *shipDiag += new MenuEntry("視点：全カメラをTXT保存（読取のみ）",nullptr,cameraAllExport);
     *shipDiag += new MenuEntry("反撃演出：手動再生試験（実験）",nullptr,eruptionStart);
+    *shipDiag += new MenuEntry("反撃演出：X座標反転試験（実験）",nullptr,eruptionMirrorStart);
     *shipDiag += new MenuEntry("反撃演出：再生試験の状態確認・終了",nullptr,eruptionReport);
     *shipDiag += new MenuEntry("反撃演出：再生前チェックをTXT保存（読取のみ）",nullptr,seaCutFaultExport);
     *shipDiag += new MenuEntry("反撃演出：カメラ切替処理をTXT保存（読取のみ）",nullptr,seaCutDispatchExport);
