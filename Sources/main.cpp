@@ -7382,7 +7382,7 @@ static void seaCutDispatchExport(MenuEntry*) {
 }
 
 
-// v0.9.44: v0.9.14's native camera invocation has been removed.
+// v0.9.45: v0.9.14's native camera invocation has been removed.
 // Inspect the faulting instructions and resource records while paused.
 // No game writes, native invocations, hooks, or background scans.
 
@@ -7628,11 +7628,66 @@ static bool mirrorStep(){
     for(U i=0;i<5;++i){U w=0;if(!memory.read(child+mirrorOffsets[i],w)||w!=mirrorWritten[i]){mirrorRestore();return eruptionBad(207,w,mirrorWritten[i]);}}
     ++mirrorVerified;return true;
 }
+
+static const U sourceExpected[]={0x4D4E4143u,0x07000000u,0x00000657u,0x0000065Cu,0x00000000u,0x437A0000u,0x00000003u,0x00000014u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x54434944u,0x0000004Cu,0x00000003u,0xFFFFFFFFu,0x00000003u,0x00000000u,0x00000000u,0x00000046u,0x00010000u,0x00000624u,0x00000024u,0x000000AEu,0x00020001u,0x00000639u,0x000001ACu,0x000000CEu,0x00030002u,0x0000060Eu,0x00000228u,0x007F0000u,0x000005F8u,0x00000005u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x0000000Cu,0x00000094u,0x000000ECu,0x00000000u,0x437A0000u,0x00000000u,0x00000004u,0x00000001u,0x00000004u,0x00000000u,0x437A0000u,0x00000008u,0x00000006u,0x3B83126Fu,0x00000000u,0x41000000u,0x00000000u,0x00000000u,0x42480000u,0x41200000u,0x3D8B20D1u,0x3D8B22C9u,0x42B40000u,0x00000000u,0x00000000u,0x00000000u,0x430C0000u,0x00000000u,0x00000000u,0x00000000u,0x43440000u,0x40A00000u,0xBE2CB734u,0xBE2C8AE9u,0x437A0000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x437A0000u,0x00000000u,0x00000004u,0x00000001u,0x00000004u,0x00000000u,0x437A0000u,0x00000008u,0x00000003u,0x3B83126Fu,0x00000000u,0x42400000u,0x00000000u,0x00000000u,0x42480000u,0x41F00000u,0xBDCCCCCDu,0xBDCCCCCDu,0x437A0000u,0x41A00000u,0x00000000u,0x00000000u,0x00000000u,0x437A0000u,0x00000000u,0x00000004u,0x00000001u,0x00000004u,0x00000000u,0x437A0000u,0x00000008u,0x00000005u,0x3B83126Fu,0x00000000u,0x429C0000u,0x00000000u,0x00000000u,0x42480000u,0x429B999Au,0xBB80172Cu,0xBB80177Au,0x42B40000u,0x429B6666u,0x00000000u,0x00000000u,0x42F00000u,0x429BE666u,0x3A83126Fu,0x3A83126Fu,0x437A0000u,0x429C0000u,0x00000000u,0x00000000u,0x00000000u,0x00000485u,0x00000000u,0x00000004u,0x00000000u,0x437A0000u,0x00000000u,0x00000004u,0x00000001u,0x00000004u,0x00000000u,0x437A0000u,0x00000008u,0x00000005u,0x3B83126Fu,0x00000000u,0x3F32B8C2u,0x00000000u,0x00000000u,0x42480000u,0x3F060A92u,0xBBA99B75u,0xBBA99C16u,0x42B40000u,0x3EA0D97Cu,0x00000000u,0x00000000u,0x43480000u,0x3F32B8C2u,0x00000000u,0x00000000u,0x437A0000u,0x3F32B8C2u,0x00000000u,0x00000000u,0x00000000u,0x000003DEu,0x00000004u,0x0000000Cu,0x00000154u,0x000002DCu,0x00000000u,0x437A0000u,0x00000000u,0x00000000u,0x00000003u,0x0000000Cu,0x0000003Cu,0x000000DCu,0x00000000u,0x42780000u,0x00000008u,0x00000002u,0x3C842108u,0x00000000u,0x41000000u,0x00000000u,0x00000000u,0x42780000u,0x415E147Bu,0x3E4CCCCDu,0x00000000u,0x42780000u,0x42C80000u,0x000000C4u,0x00000012u,0x3CD79436u,0x00000000u,0x415E147Bu,0x40000000u,0x415C7AE1u,0x40800000u,0x41747AE1u,0x40C00000u,0x416E147Bu,0x41000000u,0x41863D71u,0x41200000u,0x418570A4u,0x41400000u,0x418CA3D7u,0x41600000u,0x418970A4u,0x41800000u,0x419570A4u,0x41900000u,0x41930A3Du,0x41A00000u,0x419D70A4u,0x41B00000u,0x419A3D71u,0x41B80000u,0x41A170A4u,0x41C80000u,0x419F0A3Du,0x41D00000u,0x41A4A3D7u,0x41D80000u,0x41A170A4u,0x41E00000u,0x41A88F5Cu,0x42180000u,0x41A88F5Cu,0x42C80000u,0x437A0000u,0x00000008u,0x00000004u,0x3BDA740Eu,0x00000000u,0x41A88F5Cu,0x00000000u,0x00000000u,0x41F00000u,0xC1200000u,0x00000000u,0x00000000u,0x42700000u,0xC1200000u,0x00000000u,0x00000000u,0x43160000u,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x437A0000u,0x00000000u,0x00000000u,0x00000003u,0x0000000Cu,0x0000004Cu,0x0000010Cu,0x00000000u,0x42700000u,0x00000008u,0x00000003u,0x3C888889u,0x00000000u,0x41600000u,0x00000000u,0x00000000u,0x42480000u,0x418B3333u,0x3E028A62u,0x3E028DD1u,0x42700000u,0x41B4E148u,0x3F4E61C4u,0x3F4E6359u,0x42700000u,0x42B40000u,0x000000C4u,0x00000016u,0x3D088889u,0x00000000u,0x41B4E148u,0x40000000u,0x41C747AEu,0x40A00000u,0x41BDAE14u,0x40E00000u,0x41D8147Bu,0x41100000u,0x41CA7AE1u,0x41300000u,0x41E347AEu,0x41500000u,0x41D67AE1u,0x41600000u,0x41EF47AEu,0x41800000u,0x41E347AEu,0x41880000u,0x41FA7AE1u,0x41980000u,0x41F0147Bu,0x41A00000u,0x4203A3D7u,0x41A80000u,0x420070A4u,0x41B00000u,0x42093D71u,0x41B80000u,0x42053D71u,0x41C00000u,0x420CD70Au,0x41C80000u,0x4209A3D7u,0x41D00000u,0x420FA3D7u,0x41D80000u,0x420CD70Au,0x41E00000u,0x4210D70Au,0x41E80000u,0x420ED70Au,0x41F00000u,0x42120A3Du,0x42B40000u,0x437A0000u,0x00000008u,0x00000005u,0x3BCCCCCDu,0x00000000u,0x42120A3Du,0x00000000u,0x00000000u,0x41200000u,0x42120A3Du,0x00000000u,0x00000000u,0x42480000u,0x41A00000u,0x00000000u,0x00000000u,0x428C0000u,0x41A00000u,0x00000000u,0x00000000u,0x43200000u,0x41600000u,0x00000000u,0x00000000u,0x00000000u,0x437A0000u,0x00000000u,0x00000004u,0x00000001u,0x00000004u,0x00000000u,0x437A0000u,0x00000008u,0x00000002u,0x3B83126Fu,0x00000000u,0x00000000u,0x00000000u,0x00000000u,0x437A0000u,0x00000000u,0x00000000u,0x00000000u};
+struct SourceKey { U offset, original; };
+static const SourceKey sourceKeys[]={{0xE0,0x41000000},
+{0xF0,0x41200000},
+{0xF4,0x3D8B20D1},
+{0xF8,0x3D8B22C9},
+{0x120,0x40A00000},
+{0x124,0xBE2CB734},
+{0x128,0xBE2C8AE9},
+{0x2F0,0x41000000},
+{0x300,0x415E147B},
+{0x304,0x3E4CCCCD},
+{0x324,0x415E147B},
+{0x32C,0x415C7AE1},
+{0x334,0x41747AE1},
+{0x33C,0x416E147B},
+{0x344,0x41863D71},
+{0x34C,0x418570A4},
+{0x354,0x418CA3D7},
+{0x35C,0x418970A4},
+{0x364,0x419570A4},
+{0x36C,0x41930A3D},
+{0x374,0x419D70A4},
+{0x37C,0x419A3D71},
+{0x384,0x41A170A4},
+{0x38C,0x419F0A3D},
+{0x394,0x41A4A3D7},
+{0x39C,0x41A170A4},
+{0x3A4,0x41A88F5C},
+{0x3AC,0x41A88F5C},
+{0x3C8,0x41A88F5C},
+{0x3D8,0xC1200000},
+{0x3E8,0xC1200000}};
+static U sourceApplied=0,sourceWrites=0;
+static bool sourceMode=false;
+static bool sourceIdentity(){U owner=0,a=0;return reflectReadGlobal(0x004D5BA8,owner)&&owner==eruptionOwner&&eruptionFind(owner,1,"eruption",a)&&a==eruptionAnim;}
+static bool sourceRestore(){
+    if(!sourceApplied)return true;
+    if(!sourceIdentity())return false;
+    while(sourceApplied){const auto &k=sourceKeys[sourceApplied-1];U w=0;
+        if(!smokeRead(eruptionAnim+k.offset,w))return false;
+        if(w!=k.original){if(w!=(k.original^0x80000000u)||!memory.write(eruptionAnim+k.offset,k.original)||!smokeRead(eruptionAnim+k.offset,w)||w!=k.original)return false;}
+        --sourceApplied;
+    }return true;
+}
+static bool sourceApply(){
+    if(sourceApplied||!sourceIdentity())return false;
+    for(U i=0;i<sizeof(sourceExpected)/sizeof(U);++i){U w=0;if(!smokeRead(eruptionAnim+4*i,w)||w!=sourceExpected[i])return false;}
+    for(const auto &k:sourceKeys){U w=0;++sourceApplied;
+        if(!memory.write(eruptionAnim+k.offset,k.original^0x80000000u)||!smokeRead(eruptionAnim+k.offset,w)||w!=(k.original^0x80000000u)){sourceRestore();return false;}++sourceWrites;
+    }return true;
+}
+
 static void eruptionTick(){
-    if(!eruptionLive()){if(eruptionMirror)mirrorRestore();eruptionTrialActive=false;eruptionStatus=3;return;}
+    if(!eruptionLive()){sourceRestore();if(eruptionMirror)mirrorRestore();eruptionTrialActive=false;eruptionStatus=3;return;}
     using Dispatch=void(*)(void*,U,const void*,U);
     if(eruptionTicks==0){
         eruptionCapture(0,0);
+        if(sourceMode&&!sourceApply()){eruptionBad(301);eruptionTrialActive=false;eruptionStatus=3;return;}
         eruptionStatus=1;eruptionTicks=1;eruptionPhase=1;
         reinterpret_cast<Dispatch>(uintptr_t(0x00295D68))(reinterpret_cast<void*>(uintptr_t(eruptionBind)),0,reinterpret_cast<const void*>(uintptr_t(eruptionAnim)),0);
         eruptionPhase=2;eruptionCapture(1,2);
@@ -7641,7 +7696,7 @@ static void eruptionTick(){
         if(eruptionMirror&&!mirrorRestore()){eruptionBad(206);eruptionTrialActive=false;eruptionStatus=3;return;}
         eruptionTrialActive=false;eruptionStatus=2;eruptionPhase=3;
         reinterpret_cast<Dispatch>(uintptr_t(0x00295D68))(reinterpret_cast<void*>(uintptr_t(eruptionBind)),0,reinterpret_cast<const void*>(uintptr_t(eruptionNormal)),0);
-        eruptionPhase=4;eruptionCapture(250,4);
+        eruptionPhase=4;if(!sourceRestore()){eruptionBad(302);eruptionStatus=3;}eruptionCapture(250,4);
     }else {
         if(eruptionMirror&&!mirrorStep()){
             mirrorRestore();eruptionTrialActive=false;eruptionStatus=3;eruptionPhase=3;
@@ -7652,6 +7707,8 @@ static void eruptionTick(){
     }
 }
 static void eruptionStartMode(bool mirror){
+    if(sourceApplied){MessageBox("元データ未復元。ゲームを再起動してください。")();return;}
+    sourceMode=mirror;sourceWrites=0;mirror=false;
     if(timingPatched){MessageBox("前回の追跡が未解除です。状態確認・終了を実行してください。")();return;}
     if(mirrorPending){MessageBox("前回の反転試験が未復帰です。ゲームを再起動してください。")();return;}
     U owner=0,cam=0,bind=0,vt=0,anim=0,normal=0,duration=0,tracks=0,w=0;
@@ -7699,20 +7756,22 @@ static void eruptionStartMode(bool mirror){
     MessageBox("再生試験待ち。メニューを閉じて10秒待ってください。")();
 }
 static void eruptionStart(MenuEntry*){eruptionStartMode(false);}
-static void eruptionMirrorStart(MenuEntry*){eruptionStartMode(false);}
+static void eruptionMirrorStart(MenuEntry*){eruptionStartMode(true);}
 static void eruptionReport(MenuEntry*){
     if(eruptionTrialActive){MessageBox("試験中。メニューを閉じて待ってください。")();return;}
     bool ok=eruptionOwner?smokeRestore():true;
     bool timingOK=timingRestore();
-    std::string out="v0.9.44\nSTATUS="+std::to_string(eruptionStatus)+" PHASE="+std::to_string(eruptionPhase)+" TICKS="+std::to_string(eruptionTicks)+
+    bool sourceOK=sourceRestore();
+    std::string out="v0.9.45\nSTATUS="+std::to_string(eruptionStatus)+" PHASE="+std::to_string(eruptionPhase)+" TICKS="+std::to_string(eruptionTicks)+
         "\nFAIL="+std::to_string(eruptionFail)+" ACTUAL="+hex8(eruptionActual)+" EXPECTED="+hex8(eruptionExpected)+
         "\nOWNER="+hex8(eruptionOwner)+" CAM="+hex8(eruptionCam)+" BIND="+hex8(eruptionBind)+"\nNORMAL="+hex8(eruptionNormal)+" ANIM="+hex8(eruptionAnim)+"\nHOOK_RESTORED="+std::to_string(ok)+"\n";
+    out+="SOURCE_MODE="+std::to_string(sourceMode)+" SOURCE_WRITES="+std::to_string(sourceWrites)+" SOURCE_PENDING="+std::to_string(sourceApplied)+" SOURCE_RESTORED="+std::to_string(sourceOK)+"\n";
     out+="MIRROR="+std::to_string(eruptionMirror)+" WRITES="+std::to_string(mirrorCount)+" VERIFIED="+std::to_string(mirrorVerified)+" SKIPPED="+std::to_string(mirrorSkipped)+" PENDING="+std::to_string(mirrorPending)+"\n";
     out+="TIMING_RESTORED="+std::to_string(timingOK)+" TOTAL="+std::to_string(timingTotal)+" RECORDED="+std::to_string(timingCount)+"\n";
     out+="PREFLIP_WRITES="+std::to_string(preFlipWrites)+" COPIED="+std::to_string(preFlipCopied)+" ERRORS="+std::to_string(preFlipErrors)+" PENDING="+std::to_string(preFlipPending)+"\n";
     bool saved=false;std::string filename;
     for(U i=0;i<100;++i){
-        char n[64];std::snprintf(n,sizeof(n),"ship_camera_screenpath_safe_%02u.txt",i);
+        char n[64];std::snprintf(n,sizeof(n),"ship_camera_sourceflip_%02u.txt",i);
         std::string path=std::string("/luma/plugins/000400000005C300/")+n;
         int exists=File::Exists(path);if(exists==1)continue;if(exists!=0)break;
         File f;if(File::Open(f,path,File::RWC|File::SYNC)!=0)break;
@@ -7732,7 +7791,7 @@ static void eruptionReport(MenuEntry*){
             const U offsets[]={0x4C,0x8C,0xBC,0x148};std::string line="MATRIX";for(U k=0;k<48;++k){line+=" "+hex8(offsets[k/12]+4*(k%12))+":";line+=(h.mask[k/32]&(1u<<(k%32)))?hex8(h.words[k]):std::string("NA");}emit(line+"\n");}
         emit("EXPORT_COMPLETE\n");saved=good&&f.Flush()==0;if(f.Close()!=0)saved=false;filename=n;break;
     }
-    eruptionOwner=0;
+    if(sourceOK)eruptionOwner=0;
     MessageBox reportBox(out+"\n"+(saved?filename:std::string("TXT保存失敗")));
     reportBox();
 }
@@ -7742,7 +7801,7 @@ static void eruptionTimingExport(MenuEntry*){
     if(!Process::IsPaused()||!specialCodeGuard()||!cameraTraceIdle()||eruptionTrialActive||timingPatched){MessageBox("戦闘中に他の試験を終了して実行してください。")();return;}
     U owner=0,begin=0,end=0;
     if(!reflectReadGlobal(0x004D5BA8,owner)||!smokeRead(owner+12,begin)||!smokeRead(owner+16,end)||end<begin||end-begin!=24){MessageBox("演出データ未確認。変更なし。")();return;}
-    std::string out="v0.9.44 CANM FULL TRACKS (read only)\n";
+    std::string out="v0.9.45 CANM FULL TRACKS (read only)\n";
     U found=0,unread=0;
     for(U i=0;i<2;++i){
         U rec=0,data=0,size=0,tag=0,rel=0;
@@ -7793,7 +7852,7 @@ static void seaCutFaultExport(MenuEntry*) {
         path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.9.44 - camera fault investigation, read only\n";
+    std::string out="Slime MoriMori 3 JP v0.9.45 - camera fault investigation, read only\n";
     out+="PREVIOUS_FAULT_PC=002FA6C0 LR=00295E20 FAR=00000014\n";
     out+="OWNER="+hex8(owner)+" STATE="+hex8(o[9])+" CAM="+hex8(o[7])+
         " SECOND="+hex8(o[8])+" RECORD_BEGIN="+hex8(o[3])+" END="+hex8(o[4])+"\n";
@@ -7950,7 +8009,7 @@ static void seaCutFaultExport(MenuEntry*) {
             }
         }
     }
-    // v0.9.44: inspect the live Normal binding and its paired controllers.
+    // v0.9.45: inspect the live Normal binding and its paired controllers.
     // These are candidate argument objects, not a validated native ABI.
     // No invocation, patch, or game-memory write is performed.
     out+="\nARGUMENT_CANDIDATES_READ_ONLY\n";
@@ -8313,7 +8372,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,44,"Ship Stats JP - test (v0.9.44)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,45,"Ship Stats JP - test (v0.9.45)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -8362,6 +8421,7 @@ int main(void) {
     *shipDiag += new MenuEntry("上画面視点：戦闘カメラ制御をTXT保存（読取のみ）",nullptr,cameraControlExport);
     *shipDiag += new MenuEntry("上画面視点：参照元をTXT保存（読取のみ）",nullptr,cameraOwnerExport);
     *shipDiag += new MenuEntry("視点：全カメラをTXT保存（読取のみ）",nullptr,cameraAllExport);
+    *shipDiag += new MenuEntry("反撃演出：元データX反転試験（実験）",nullptr,eruptionMirrorStart);
     *shipDiag += new MenuEntry("反撃演出：軽量カメラ追跡試験（実験）",nullptr,eruptionStart);
     *shipDiag += new MenuEntry("反撃演出：全トラックをTXT保存（読取のみ）",nullptr,eruptionTimingExport);
     *shipDiag += new MenuEntry("反撃演出：再生試験の状態確認・終了",nullptr,eruptionReport);
@@ -8463,7 +8523,7 @@ int main(void) {
     runner=new MenuEntry("自動処理（操作不要）",run);
     *m += runner;
     m->Run();
-    eruptionTrialActive=false;timingRestore();
+    eruptionTrialActive=false;sourceRestore();timingRestore();
     if(smoke.patched){smoke.state=4;smokeRestore();}
     engine.arm(false);
     specialAutoStop();
