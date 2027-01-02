@@ -7382,7 +7382,7 @@ static void seaCutDispatchExport(MenuEntry*) {
 }
 
 
-// v0.9.35: v0.9.14's native camera invocation has been removed.
+// v0.9.36: v0.9.14's native camera invocation has been removed.
 // Inspect the faulting instructions and resource records while paused.
 // No game writes, native invocations, hooks, or background scans.
 
@@ -7390,6 +7390,42 @@ static void seaCutDispatchExport(MenuEntry*) {
 static U eruptionOwner=0, eruptionCam=0, eruptionBind=0, eruptionAnim=0, eruptionNormal=0, eruptionTicks=0;
 static U eruptionStatus=0;
 static U eruptionFail=0, eruptionActual=0, eruptionExpected=0, eruptionPhase=0;
+// Observe the verified virtual slot without assuming the native function signature.
+static constexpr U timingSlot=0x0044ED70, timingOriginal=0x002FF270;
+struct TimingHit { U tick,phase,self,caller; };
+static TimingHit timingHits[512];
+static U timingCount=0,timingTotal=0;
+static bool timingPatched=false;
+extern "C" __attribute__((used,noinline)) void shipTimingObserve(U self,U caller){
+    if(!eruptionTrialActive)return;
+    ++timingTotal;
+    if(timingCount<512)timingHits[timingCount++]={eruptionTicks,eruptionPhase,self,caller};
+}
+extern "C" __attribute__((naked,noinline,target("arm"))) void shipTimingEntry(){
+    asm volatile(
+        "push {r0-r3,r12,lr}\n"
+        "mrs r2,cpsr\n"
+        "vmrs r3,fpscr\n"
+        "push {r2,r3}\n"
+        "vpush {d0-d7}\n"
+        "mov r1,lr\n"
+        "bl shipTimingObserve\n"
+        "vpop {d0-d7}\n"
+        "pop {r2,r3}\n"
+        "vmsr fpscr,r3\n"
+        "msr cpsr_f,r2\n"
+        "pop {r0-r3,r12,lr}\n"
+        "ldr pc,1f\n"
+        ".align 2\n"
+        "1: .word 0x002FF270\n");
+}
+static U timingEntry(){return U(uintptr_t(&shipTimingEntry));}
+static bool timingRestore(){
+    if(!timingPatched)return true;
+    U w=0;if(!reflectReadGlobal(timingSlot,w))return false;
+    if(w!=timingOriginal){if(w!=timingEntry()||!Process::Patch(timingSlot,timingOriginal)||!reflectReadGlobal(timingSlot,w)||w!=timingOriginal)return false;}
+    timingPatched=false;return true;
+}
 static bool eruptionBad(U code,U actual=0,U expected=0){eruptionFail=code;eruptionActual=actual;eruptionExpected=expected;return false;}
 static bool eruptionFind(U owner,U index,const std::string &wanted,U &result){
     U begin=0,end=0,rec=0,data=0,size=0,rel=0,tag=0,count=0,bytes=0;
@@ -7559,6 +7595,7 @@ static void eruptionTick(){
     }
 }
 static void eruptionStartMode(bool mirror){
+    if(timingPatched){MessageBox("前回の追跡が未解除です。状態確認・終了を実行してください。")();return;}
     if(mirrorPending){MessageBox("前回の反転試験が未復帰です。ゲームを再起動してください。")();return;}
     U owner=0,cam=0,bind=0,vt=0,anim=0,normal=0,duration=0,tracks=0,w=0;
     std::string report; bool all=true;
@@ -7577,6 +7614,7 @@ static void eruptionStartMode(bool mirror){
     check(found&&smokeRead(anim+0x14,duration)&&duration==0x437A0000&&smokeRead(anim+0x18,tracks)&&tracks==3,"演出形式");
     check(ship::nativeWord(codeMemory,0x00295D68,w)&&w==0xE92D4070,"再生関数");
     check(reflectReadGlobal(SMOKE_SLOT,w)&&w==SMOKE_ORIGINAL,"フック未使用");
+    check(ship::nativeWord(codeMemory,timingSlot,w)&&w==timingOriginal&&ship::nativeWord(codeMemory,timingOriginal,w)&&w==0xE92D47F0,"更新関数・追跡先");
     U manager=0,controller=0;
     check(binding&&smokeRead(bind+8,manager)&&smokeRead(manager,vt)&&vt==0x0044FF24,"制御管理先");
     if(manager){U begin=0;if(smokeRead(manager+0x24,begin))smokeRead(begin,controller);}
@@ -7593,9 +7631,13 @@ static void eruptionStartMode(bool mirror){
     eruptionMirror=mirror;mirrorChild=mirrorCount=mirrorSkipped=mirrorVerified=0;mirrorPending=false;
     eruptionPoseCount=0;eruptionTicks=0;eruptionStatus=0;eruptionFail=eruptionActual=eruptionExpected=eruptionPhase=0;
     if(!eruptionLive()||!MessageBox("実験的な再生です。クラッシュの可能性があります。セーブせず試しますか？",DialogType::DialogYesNo)()||!eruptionLive())return;
+    timingCount=timingTotal=0;
+    timingPatched=true;
+    if(!Process::Patch(timingSlot,timingEntry())||!reflectReadGlobal(timingSlot,w)||w!=timingEntry()){
+        timingRestore();MessageBox("更新追跡準備失敗。再起動してください。")();return;}
     eruptionTrialActive=true;smoke.state=4;smoke.patched=true;
     if(!Process::Patch(SMOKE_SLOT,smokeCallback())||!reflectReadGlobal(SMOKE_SLOT,w)||w!=smokeCallback()){
-        eruptionTrialActive=false;smokeRestore();MessageBox("準備失敗。再起動してください。")();return;}
+        eruptionTrialActive=false;smokeRestore();timingRestore();MessageBox("準備失敗。再起動してください。")();return;}
     MessageBox("再生試験待ち。メニューを閉じて10秒待ってください。")();
 }
 static void eruptionStart(MenuEntry*){eruptionStartMode(false);}
@@ -7603,10 +7645,13 @@ static void eruptionMirrorStart(MenuEntry*){eruptionStartMode(false);}
 static void eruptionReport(MenuEntry*){
     if(eruptionTrialActive){MessageBox("試験中。メニューを閉じて待ってください。")();return;}
     bool ok=eruptionOwner?smokeRestore():true;
-    std::string out="v0.9.35\nSTATUS="+std::to_string(eruptionStatus)+" PHASE="+std::to_string(eruptionPhase)+" TICKS="+std::to_string(eruptionTicks)+
+    bool timingOK=timingRestore();
+    std::string out="v0.9.36\nSTATUS="+std::to_string(eruptionStatus)+" PHASE="+std::to_string(eruptionPhase)+" TICKS="+std::to_string(eruptionTicks)+
         "\nFAIL="+std::to_string(eruptionFail)+" ACTUAL="+hex8(eruptionActual)+" EXPECTED="+hex8(eruptionExpected)+
         "\nOWNER="+hex8(eruptionOwner)+" CAM="+hex8(eruptionCam)+" BIND="+hex8(eruptionBind)+"\nNORMAL="+hex8(eruptionNormal)+" ANIM="+hex8(eruptionAnim)+"\nHOOK_RESTORED="+std::to_string(ok)+"\n";
     out+="MIRROR="+std::to_string(eruptionMirror)+" WRITES="+std::to_string(mirrorCount)+" VERIFIED="+std::to_string(mirrorVerified)+" SKIPPED="+std::to_string(mirrorSkipped)+" PENDING="+std::to_string(mirrorPending)+"\n";
+    out+="TIMING_RESTORED="+std::to_string(timingOK)+" TOTAL="+std::to_string(timingTotal)+" RECORDED="+std::to_string(timingCount)+"\n";
+    std::string traceOut;for(U i=0;i<timingCount;++i){const TimingHit &h=timingHits[i];traceOut+="CALL TICK="+std::to_string(h.tick)+" PHASE="+std::to_string(h.phase)+" SELF="+hex8(h.self)+" LR="+hex8(h.caller)+"\n";}
     std::string poseOut="POSE_COUNT="+std::to_string(eruptionPoseCount)+"\n";
     for(U j=0;j<eruptionPoseCount;++j){
         const EruptionPose &p=eruptionPoses[j];
@@ -7622,11 +7667,11 @@ static void eruptionReport(MenuEntry*){
     }
     bool saved=false;std::string filename;
     for(U i=0;i<100;++i){
-        char n[48];std::snprintf(n,sizeof(n),"ship_camera_timing_%02u.txt",i);
+        char n[48];std::snprintf(n,sizeof(n),"ship_camera_calltrace_%02u.txt",i);
         std::string path=std::string("/luma/plugins/000400000005C300/")+n;
         int exists=File::Exists(path);if(exists==1)continue;if(exists!=0)break;
         File f;if(File::Open(f,path,File::RWC|File::SYNC)!=0)break;
-        saved=f.Write(out.data(),U(out.size()))==0&&f.Write(poseOut.data(),U(poseOut.size()))==0&&f.Flush()==0;
+        saved=f.Write(out.data(),U(out.size()))==0&&f.Write(traceOut.data(),U(traceOut.size()))==0&&f.Write(poseOut.data(),U(poseOut.size()))==0&&f.Flush()==0;
         if(f.Close()!=0)saved=false;filename=n;break;
     }
     eruptionOwner=0;
@@ -7637,7 +7682,7 @@ static void eruptionReport(MenuEntry*){
 // Read-only ARM instruction candidates; register identity and execution order are not inferred.
 static void eruptionTimingExport(MenuEntry*){
     if(!Process::IsPaused()||!specialCodeGuard()||!cameraTraceIdle()||eruptionTrialActive){MessageBox("戦闘中に他の試験を停止して実行してください。")();return;}
-    std::string out="v0.9.35 MATRIX UPDATE CANDIDATES (read only)\n";
+    std::string out="v0.9.36 MATRIX UPDATE CANDIDATES (read only)\n";
     const U tables[]={0x00450030,0x0044ED64,0x0042FD14,0x0042D048,0x0042D938,0x0044E600};
     std::vector<U> methods;unsigned unread=0;
     for(U vt:tables){
@@ -7688,7 +7733,7 @@ static void seaCutFaultExport(MenuEntry*) {
         path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.9.35 - camera fault investigation, read only\n";
+    std::string out="Slime MoriMori 3 JP v0.9.36 - camera fault investigation, read only\n";
     out+="PREVIOUS_FAULT_PC=002FA6C0 LR=00295E20 FAR=00000014\n";
     out+="OWNER="+hex8(owner)+" STATE="+hex8(o[9])+" CAM="+hex8(o[7])+
         " SECOND="+hex8(o[8])+" RECORD_BEGIN="+hex8(o[3])+" END="+hex8(o[4])+"\n";
@@ -7845,7 +7890,7 @@ static void seaCutFaultExport(MenuEntry*) {
             }
         }
     }
-    // v0.9.35: inspect the live Normal binding and its paired controllers.
+    // v0.9.36: inspect the live Normal binding and its paired controllers.
     // These are candidate argument objects, not a validated native ABI.
     // No invocation, patch, or game-memory write is performed.
     out+="\nARGUMENT_CANDIDATES_READ_ONLY\n";
@@ -8208,7 +8253,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,35,"Ship Stats JP - test (v0.9.35)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,36,"Ship Stats JP - test (v0.9.36)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -8257,7 +8302,7 @@ int main(void) {
     *shipDiag += new MenuEntry("上画面視点：戦闘カメラ制御をTXT保存（読取のみ）",nullptr,cameraControlExport);
     *shipDiag += new MenuEntry("上画面視点：参照元をTXT保存（読取のみ）",nullptr,cameraOwnerExport);
     *shipDiag += new MenuEntry("視点：全カメラをTXT保存（読取のみ）",nullptr,cameraAllExport);
-    *shipDiag += new MenuEntry("反撃演出：描画カメラ追跡試験（実験）",nullptr,eruptionStart);
+    *shipDiag += new MenuEntry("反撃演出：更新関数呼出追跡試験（実験）",nullptr,eruptionStart);
     *shipDiag += new MenuEntry("反撃演出：行列更新処理をTXT保存（読取のみ）",nullptr,eruptionTimingExport);
     *shipDiag += new MenuEntry("反撃演出：再生試験の状態確認・終了",nullptr,eruptionReport);
     *shipDiag += new MenuEntry("反撃演出：再生前チェックをTXT保存（読取のみ）",nullptr,seaCutFaultExport);
@@ -8358,6 +8403,7 @@ int main(void) {
     runner=new MenuEntry("自動処理（操作不要）",run);
     *m += runner;
     m->Run();
+    eruptionTrialActive=false;timingRestore();
     if(smoke.patched){smoke.state=4;smokeRestore();}
     engine.arm(false);
     specialAutoStop();
