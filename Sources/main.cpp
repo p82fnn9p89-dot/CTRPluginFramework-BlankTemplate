@@ -7382,7 +7382,7 @@ static void seaCutDispatchExport(MenuEntry*) {
 }
 
 
-// v0.9.43: v0.9.14's native camera invocation has been removed.
+// v0.9.44: v0.9.14's native camera invocation has been removed.
 // Inspect the faulting instructions and resource records while paused.
 // No game writes, native invocations, hooks, or background scans.
 
@@ -7704,7 +7704,7 @@ static void eruptionReport(MenuEntry*){
     if(eruptionTrialActive){MessageBox("試験中。メニューを閉じて待ってください。")();return;}
     bool ok=eruptionOwner?smokeRestore():true;
     bool timingOK=timingRestore();
-    std::string out="v0.9.43\nSTATUS="+std::to_string(eruptionStatus)+" PHASE="+std::to_string(eruptionPhase)+" TICKS="+std::to_string(eruptionTicks)+
+    std::string out="v0.9.44\nSTATUS="+std::to_string(eruptionStatus)+" PHASE="+std::to_string(eruptionPhase)+" TICKS="+std::to_string(eruptionTicks)+
         "\nFAIL="+std::to_string(eruptionFail)+" ACTUAL="+hex8(eruptionActual)+" EXPECTED="+hex8(eruptionExpected)+
         "\nOWNER="+hex8(eruptionOwner)+" CAM="+hex8(eruptionCam)+" BIND="+hex8(eruptionBind)+"\nNORMAL="+hex8(eruptionNormal)+" ANIM="+hex8(eruptionAnim)+"\nHOOK_RESTORED="+std::to_string(ok)+"\n";
     out+="MIRROR="+std::to_string(eruptionMirror)+" WRITES="+std::to_string(mirrorCount)+" VERIFIED="+std::to_string(mirrorVerified)+" SKIPPED="+std::to_string(mirrorSkipped)+" PENDING="+std::to_string(mirrorPending)+"\n";
@@ -7742,7 +7742,7 @@ static void eruptionTimingExport(MenuEntry*){
     if(!Process::IsPaused()||!specialCodeGuard()||!cameraTraceIdle()||eruptionTrialActive||timingPatched){MessageBox("戦闘中に他の試験を終了して実行してください。")();return;}
     U owner=0,begin=0,end=0;
     if(!reflectReadGlobal(0x004D5BA8,owner)||!smokeRead(owner+12,begin)||!smokeRead(owner+16,end)||end<begin||end-begin!=24){MessageBox("演出データ未確認。変更なし。")();return;}
-    std::string out="v0.9.43 CANM RESOURCE (read only)\n";
+    std::string out="v0.9.44 CANM FULL TRACKS (read only)\n";
     U found=0,unread=0;
     for(U i=0;i<2;++i){
         U rec=0,data=0,size=0,tag=0,rel=0;
@@ -7754,17 +7754,20 @@ static void eruptionTimingExport(MenuEntry*){
             U anim=0;if(!eruptionFind(owner,i,name,anim))continue;
             ++found;out+=std::string("ANIMATION=")+name+" PTR="+hex8(anim)+" OFFSET="+hex8(anim-data)+"\n";
             // Bounded raw words; relative-pointer candidates are not asserted to be tracks.
-            for(U off=0;off<0x200&&uint64_t(anim)+off+4<=limit;off+=4){
+            if(anim<data||uint64_t(anim)+0x80>limit){++unread;continue;}
+            U cap=U(limit-anim); if(cap>0x2000)cap=0x2000;
+            out+="DUMP_BYTES="+hex8(cap)+"\n";
+            for(U off=0;off<cap&&uint64_t(anim)+off+4<=limit;off+=4){
                 U w=0; if(!smokeRead(anim+off,w)){++unread;continue;}
                 out+=hex8(off)+": "+hex8(w);
                 int64_t target=int64_t(anim)+off+int32_t(w);
-                if(w&&target>=data&&target+4<=int64_t(limit)&&!(target&3))out+=" REL_CANDIDATE="+hex8(U(target)-data);
+                if(off<0xB0&&w&&target>=data&&target+4<=int64_t(limit)&&!(target&3))out+=" REL_CANDIDATE="+hex8(U(target)-data);
                 out+="\n";
             }
         }
     }
     out+="FOUND="+std::to_string(found)+" UNREAD="+std::to_string(unread)+"\n";
-    for(U i=0;i<100;++i){char n[64];std::snprintf(n,sizeof(n),"ship_camera_animation_%02u.txt",i);std::string path=std::string("/luma/plugins/000400000005C300/")+n;int e=File::Exists(path);if(e==1)continue;if(e!=0)break;
+    for(U i=0;i<100;++i){char n[64];std::snprintf(n,sizeof(n),"ship_camera_tracks_%02u.txt",i);std::string path=std::string("/luma/plugins/000400000005C300/")+n;int e=File::Exists(path);if(e==1)continue;if(e!=0)break;
         if(tableSave(path,out)){MessageBox(std::string("TXT保存成功\n")+n)();return;}break;}
     MessageBox("TXT保存失敗")();
 }
@@ -7790,7 +7793,7 @@ static void seaCutFaultExport(MenuEntry*) {
         path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.9.43 - camera fault investigation, read only\n";
+    std::string out="Slime MoriMori 3 JP v0.9.44 - camera fault investigation, read only\n";
     out+="PREVIOUS_FAULT_PC=002FA6C0 LR=00295E20 FAR=00000014\n";
     out+="OWNER="+hex8(owner)+" STATE="+hex8(o[9])+" CAM="+hex8(o[7])+
         " SECOND="+hex8(o[8])+" RECORD_BEGIN="+hex8(o[3])+" END="+hex8(o[4])+"\n";
@@ -7947,7 +7950,7 @@ static void seaCutFaultExport(MenuEntry*) {
             }
         }
     }
-    // v0.9.43: inspect the live Normal binding and its paired controllers.
+    // v0.9.44: inspect the live Normal binding and its paired controllers.
     // These are candidate argument objects, not a validated native ABI.
     // No invocation, patch, or game-memory write is performed.
     out+="\nARGUMENT_CANDIDATES_READ_ONLY\n";
@@ -8310,7 +8313,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,43,"Ship Stats JP - test (v0.9.43)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,44,"Ship Stats JP - test (v0.9.44)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
@@ -8360,7 +8363,7 @@ int main(void) {
     *shipDiag += new MenuEntry("上画面視点：参照元をTXT保存（読取のみ）",nullptr,cameraOwnerExport);
     *shipDiag += new MenuEntry("視点：全カメラをTXT保存（読取のみ）",nullptr,cameraAllExport);
     *shipDiag += new MenuEntry("反撃演出：軽量カメラ追跡試験（実験）",nullptr,eruptionStart);
-    *shipDiag += new MenuEntry("反撃演出：元アニメーションをTXT保存（読取のみ）",nullptr,eruptionTimingExport);
+    *shipDiag += new MenuEntry("反撃演出：全トラックをTXT保存（読取のみ）",nullptr,eruptionTimingExport);
     *shipDiag += new MenuEntry("反撃演出：再生試験の状態確認・終了",nullptr,eruptionReport);
     *shipDiag += new MenuEntry("反撃演出：再生前チェックをTXT保存（読取のみ）",nullptr,seaCutFaultExport);
     *shipDiag += new MenuEntry("反撃演出：カメラ切替処理をTXT保存（読取のみ）",nullptr,seaCutDispatchExport);
