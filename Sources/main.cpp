@@ -7382,7 +7382,7 @@ static void seaCutDispatchExport(MenuEntry*) {
 }
 
 
-// v0.9.27: v0.9.14's native camera invocation has been removed.
+// v0.9.28: v0.9.14's native camera invocation has been removed.
 // Inspect the faulting instructions and resource records while paused.
 // No game writes, native invocations, hooks, or background scans.
 
@@ -7412,14 +7412,23 @@ static bool eruptionFind(U owner,U index,const std::string &wanted,U &result){
 // Validate the actual controller vector, not manager+0x10.
 static bool eruptionControllers(U bind,U normal,U anim,bool running){
     U manager=0,vt=0,begin=0,end=0,index=0;
-    if(!smokeRead(bind+8,manager)||!smokeRead(manager,vt)||vt!=0x0044FF24||
-       !smokeRead(manager+0x24,begin)||!smokeRead(manager+0x28,end)||
-       end<begin||end-begin!=8||!smokeRead(manager+0x64,index)||index>=2)return false;
+    if(!smokeRead(bind+8,manager))return eruptionBad(111,bind+8);
+    if(!smokeRead(manager,vt))return eruptionBad(112,manager);
+    if(vt!=0x0044FF24)return eruptionBad(113,vt,0x0044FF24);
+    if(!smokeRead(manager+0x24,begin))return eruptionBad(114,manager+0x24);
+    if(!smokeRead(manager+0x28,end))return eruptionBad(115,manager+0x28);
+    if(end<begin||end-begin!=8)return eruptionBad(116,end,begin+8);
+    if(!smokeRead(manager+0x64,index))return eruptionBad(117,manager+0x64);
+    if(index>=2)return eruptionBad(118,index,1);
     for(U i=0;i<2;++i){
-        U p=0,fn=0,stored=0;
-        if(!smokeRead(begin+4*i,p)||!smokeRead(p,vt)||vt!=0x0044E688||
-           !ship::nativeWord(codeMemory,vt+0x24,fn)||fn!=0x002FA69C||
-           !smokeRead(p+0x54,stored)||(stored!=normal&&(!running||stored!=anim)))return false;
+        U p=0,fn=0,stored=0,base=120+10*i;
+        if(!smokeRead(begin+4*i,p))return eruptionBad(base,begin+4*i);
+        if(!smokeRead(p,vt))return eruptionBad(base+1,p);
+        if(vt!=0x0044E688)return eruptionBad(base+2,vt,0x0044E688);
+        if(!ship::nativeWord(codeMemory,vt+0x24,fn))return eruptionBad(base+3,vt+0x24);
+        if(fn!=0x002FA69C)return eruptionBad(base+4,fn,0x002FA69C);
+        if(!smokeRead(p+0x54,stored))return eruptionBad(base+5,p+0x54);
+        if(stored!=normal&&(!running||stored!=anim))return eruptionBad(base+6,stored,normal);
     }
     return true;
 }
@@ -7435,7 +7444,7 @@ static bool eruptionLive(){
     if(!smokeRead(bind,vt)||vt!=0x00450204)return eruptionBad(8,vt,0x00450204);
     if(!eruptionFind(owner,0,"Normal",normal)||normal!=eruptionNormal)return eruptionBad(9,normal,eruptionNormal);
     if(!eruptionFind(owner,1,"eruption",anim)||anim!=eruptionAnim)return eruptionBad(10,anim,eruptionAnim);
-    if(!eruptionControllers(bind,normal,anim,eruptionTicks!=0))return eruptionBad(11,bind,eruptionBind);
+    if(!eruptionControllers(bind,normal,anim,eruptionTicks!=0))return false;
     return true;
 }
 static void eruptionTick(){
@@ -7492,12 +7501,12 @@ static void eruptionStart(MenuEntry*){
 static void eruptionReport(MenuEntry*){
     if(eruptionTrialActive){MessageBox("試験中。メニューを閉じて待ってください。")();return;}
     bool ok=eruptionOwner?smokeRestore():true;
-    std::string out="v0.9.27\nSTATUS="+std::to_string(eruptionStatus)+" PHASE="+std::to_string(eruptionPhase)+" TICKS="+std::to_string(eruptionTicks)+
+    std::string out="v0.9.28\nSTATUS="+std::to_string(eruptionStatus)+" PHASE="+std::to_string(eruptionPhase)+" TICKS="+std::to_string(eruptionTicks)+
         "\nFAIL="+std::to_string(eruptionFail)+" ACTUAL="+hex8(eruptionActual)+" EXPECTED="+hex8(eruptionExpected)+
         "\nOWNER="+hex8(eruptionOwner)+" CAM="+hex8(eruptionCam)+" BIND="+hex8(eruptionBind)+"\nNORMAL="+hex8(eruptionNormal)+" ANIM="+hex8(eruptionAnim)+"\nHOOK_RESTORED="+std::to_string(ok)+"\n";
     bool saved=false;std::string filename;
     for(U i=0;i<100;++i){
-        char n[48];std::snprintf(n,sizeof(n),"ship_camera_trial_%02u.txt",i);
+        char n[48];std::snprintf(n,sizeof(n),"ship_camera_trial_detail_%02u.txt",i);
         std::string path=std::string("/luma/plugins/000400000005C300/")+n;
         int exists=File::Exists(path);if(exists==1)continue;if(exists!=0)break;
         File f;if(File::Open(f,path,File::RWC|File::SYNC)!=0)break;
@@ -7530,7 +7539,7 @@ static void seaCutFaultExport(MenuEntry*) {
         path.clear();
     }
     if(path.empty()){MessageBox("出力先が満杯です。")();return;}
-    std::string out="Slime MoriMori 3 JP v0.9.27 - camera fault investigation, read only\n";
+    std::string out="Slime MoriMori 3 JP v0.9.28 - camera fault investigation, read only\n";
     out+="PREVIOUS_FAULT_PC=002FA6C0 LR=00295E20 FAR=00000014\n";
     out+="OWNER="+hex8(owner)+" STATE="+hex8(o[9])+" CAM="+hex8(o[7])+
         " SECOND="+hex8(o[8])+" RECORD_BEGIN="+hex8(o[3])+" END="+hex8(o[4])+"\n";
@@ -7687,7 +7696,7 @@ static void seaCutFaultExport(MenuEntry*) {
             }
         }
     }
-    // v0.9.27: inspect the live Normal binding and its paired controllers.
+    // v0.9.28: inspect the live Normal binding and its paired controllers.
     // These are candidate argument objects, not a validated native ABI.
     // No invocation, patch, or game-memory write is performed.
     out+="\nARGUMENT_CANDIDATES_READ_ONLY\n";
@@ -8050,7 +8059,7 @@ void PatchProcess(FwkSettings &) {}
 void OnProcessExit(void) {}
 int main(void) {
     if (Process::GetTitleID()!=ship::TITLE) return 0;
-    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,27,"Ship Stats JP - test (v0.9.27)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
+    PluginMenu *m=new PluginMenu("船ステータス変更",0,9,28,"Ship Stats JP - test (v0.9.28)\n日本版専用・試作版\n装備反映上限：HP30000 / 攻撃5000 / 速度1000\nセーブのバックアップを推奨します。");
     m->SynchronizeWithFrame(true);
     m->OnFirstOpening=profileFirstOpening;
     *m += new MenuEntry("最大HPを設定",nullptr,hp);
